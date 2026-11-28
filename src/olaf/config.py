@@ -1,6 +1,6 @@
 from __future__ import annotations
+
 import os
-import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +47,7 @@ class ReasonerConfig:
     java: str = "java"
     memory_mb: int = 2048
     timeout_seconds: int = 120
+    max_concurrent: int = 2   # JVMs running at once, across all sessions
 
 
 @dataclass
@@ -59,6 +60,10 @@ class Config:
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
+        if path is None and (env_path := os.environ.get("OLAF_CONFIG")):
+            if not Path(env_path).exists():
+                raise SystemExit(f"OLAF_CONFIG points to a missing file: {env_path}")
+            path = env_path
         if path is None:
             for candidate in ("config.toml", "olaf.toml"):
                 p = Path(candidate)
@@ -78,10 +83,7 @@ class Config:
             cfg.qdrant.url = q.get("url", cfg.qdrant.url)
             cfg.qdrant.api_key = q.get("api_key", cfg.qdrant.api_key)
             cfg.qdrant.collection = q.get("collection", cfg.qdrant.collection)
-            if "concepts_collection" in q and "index_prefix" not in q:
-                print("Warning: [qdrant] concepts_collection is deprecated, rename it to index_prefix "
-                      "(the index holds classes, individuals and properties).", file=sys.stderr)
-            cfg.qdrant.index_prefix = q.get("index_prefix", q.get("concepts_collection", cfg.qdrant.index_prefix))
+            cfg.qdrant.index_prefix = q.get("index_prefix", cfg.qdrant.index_prefix)
             if fm := q.get("field_mapping"):
                 cfg.qdrant.field_mapping.text = fm.get("text", cfg.qdrant.field_mapping.text)
                 cfg.qdrant.field_mapping.doc_id = fm.get("doc_id", cfg.qdrant.field_mapping.doc_id)
@@ -104,6 +106,7 @@ class Config:
             cfg.reasoner.java = r.get("java", cfg.reasoner.java)
             cfg.reasoner.memory_mb = r.get("memory_mb", cfg.reasoner.memory_mb)
             cfg.reasoner.timeout_seconds = r.get("timeout_seconds", cfg.reasoner.timeout_seconds)
+            cfg.reasoner.max_concurrent = r.get("max_concurrent", cfg.reasoner.max_concurrent)
 
         cfg.qdrant.api_key = os.environ.get("QDRANT_API_KEY", cfg.qdrant.api_key)
 

@@ -7,7 +7,7 @@ Python just: connects to OLAF, exposes the read-only tools to LiteLLM, and runs 
 
 Usage:
     python agent.py                                   # interactive session
-    python agent.py --question "Which bonds fund renewable projects?"
+    python agent.py --question "Which organisations are mentioned as partners?"
     python agent.py --config my.toml --show-sparql
 """
 
@@ -23,8 +23,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_common import LoopSettings, ToolLoop, logger, run, setup_logging  # noqa: E402
-
+from agent_common import LoopSettings, ToolLoop, logger, olaf_headers, run, select_context, setup_logging  # noqa: E402
 from prompts import WRAP_UP_PROMPT, build_system_prompt  # noqa: E402
 
 # Tools that only read the store. Anything else (create/update/merge/delete/load/mark…) is
@@ -130,30 +129,15 @@ async def interactive_loop(agent: SearchingAgent) -> None:
 
 async def main_async(config: dict, question: str | None, show_sparql: bool) -> None:
     olaf_url = config["olaf"]["url"]
-    ontology_id = config["olaf"]["ontology_id"]
     logger.info("Connecting to OLAF at %s", olaf_url)
 
-    async with sse_client(olaf_url) as (read, write):
+    async with sse_client(olaf_url, headers=olaf_headers(config["olaf"])) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            # Select the ontology for this connection (session state only, nothing is written).
-            switch = await session.call_tool("ontology_switch", {"ontology_id": ontology_id})
-            switch_text = switch.content[0].text if switch.content else ""
-            if switch_text.startswith("Error"):
-                raise SystemExit(f"Cannot use ontology '{ontology_id}': {switch_text}")
-            logger.info("Active ontology: %s", ontology_id)
-
-            # Source chunks must be read from the collection the ontology was built from.
-            if collection := config["olaf"].get("collection"):
-                args: dict = {"collection": collection}
-                if config["olaf"].get("field_mapping"):
-                    args["field_mapping"] = config["olaf"]["field_mapping"]
-                switch = await session.call_tool("chunk_collection_switch", args)
-                switch_text = switch.content[0].text if switch.content else ""
-                if switch_text.startswith("Error"):
-                    raise SystemExit(f"Cannot use collection '{collection}': {switch_text}")
-                logger.info("Chunk collection: %s", collection)
+            # Ontology, chunk collection (source chunks are read from the collection the ontology
+            # was built from) and seeds for this connection — session state only, nothing is written.
+            await select_context(session, config["olaf"])
 
             tools_result = await session.list_tools()
             read_only = [t for t in tools_result.tools if t.name in READ_ONLY_TOOLS]

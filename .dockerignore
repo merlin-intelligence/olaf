@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+config.toml
+config.local.toml
+venv/
+.venv/
+seeds/
+demos/
+**/__pycache__/
+*.log

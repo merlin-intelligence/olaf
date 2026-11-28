@@ -317,6 +317,18 @@ async def select_context(session: ClientSession, olaf_cfg: dict, create: bool = 
         logger.info("Seeds: all loaded seeds")
 
 
+def olaf_headers(olaf_cfg: dict) -> dict[str, str]:
+    """HTTP headers for the SSE connection to OLAF: `Authorization: Bearer <token>` when the
+    server requires a token (OLAF_AUTH_TOKEN). The token is read from the env var named by
+    [olaf] auth_token_env, never stored in the config."""
+    if not (env := olaf_cfg.get("auth_token_env")):
+        return {}
+    token = os.environ.get(env)
+    if not token:
+        raise SystemExit(f"Environment variable {env} is not set.")
+    return {"Authorization": f"Bearer {token}"}
+
+
 def setup_logging(level: str) -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),

@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -16,7 +17,7 @@ from qdrant_client import QdrantClient
 from .chunks import ChunkStore
 from .config import Config, FieldMapping
 from .embeddings import EmbeddingService, preload_model
-from .ontology import RDF_FORMATS, OntologyStore, seed_graph
+from .ontology import CHUNK_ID_PATTERN, LANG_TAG_PATTERN, RDF_FORMATS, OntologyStore, seed_graph
 from .reasoner import Reasoner
 
 
@@ -70,16 +71,31 @@ async def _index_seed(onto: OntologyStore, embed: EmbeddingService, config: Conf
     return await asyncio.to_thread(embed.index_collection, collection, entities)
 
 
-async def _make_shared_infra(config: Config) -> tuple[OntologyStore, QdrantClient, ChunkStore]:
-    """Create and bootstrap infrastructure objects shared across all SSE connections."""
-    await _preload_embeddings(config)
+def _limit(arguments: dict, default: int, maximum: int) -> int:
+    """A tool's `limit` argument, clamped to [1, maximum]."""
+    return max(1, min(int(arguments.get("limit", default)), maximum))
+
+
+def _make_clients(config: Config) -> tuple[OntologyStore, QdrantClient, ChunkStore]:
+    """Create the infrastructure objects shared by every session (not bootstrapped yet)."""
     onto = OntologyStore(url=config.oxigraph.url)
-    await onto.bootstrap(config.ontology.ontology_id, config.ontology.base_uri, config.ontology.name)
     qdrant = QdrantClient(url=config.qdrant.url, api_key=config.qdrant.api_key)
     chunks = ChunkStore(
         config.qdrant.url, config.qdrant.collection, config.qdrant.field_mapping,
         config.ontology.ontology_id, config.qdrant.api_key,
     )
+    return onto, qdrant, chunks
+
+
+async def _bootstrap(config: Config, onto: OntologyStore) -> None:
+    await onto.bootstrap(config.ontology.ontology_id, config.ontology.base_uri, config.ontology.name)
+    await _preload_embeddings(config)
+
+
+async def _make_shared_infra(config: Config) -> tuple[OntologyStore, QdrantClient, ChunkStore]:
+    """Create and bootstrap the infrastructure objects (stdio and CLI)."""
+    onto, qdrant, chunks = _make_clients(config)
+    await _bootstrap(config, onto)
     return onto, qdrant, chunks
 
 
@@ -115,17 +131,19 @@ def create_server(
 
     reasoner: Reasoner | None = None
     if config.reasoner.enabled:
-        reasoner = Reasoner(config.reasoner.java, config.reasoner.memory_mb, config.reasoner.timeout_seconds)
+        reasoner = Reasoner(config.reasoner.java, config.reasoner.memory_mb, config.reasoner.timeout_seconds,
+                            config.reasoner.max_concurrent)
 
     def _index_failed(e: Exception) -> str:
         print(f"Warning: semantic index not updated ({e})", file=sys.stderr)
         return f"Ontology updated, but the semantic index (concept/property_semantic_search) was not: {e}"
 
-    def _index(action) -> str | None:
+    async def _index(action) -> str | None:
         """Update the semantic index. The ontology change is already written at this point,
-        so a failure is reported as a warning instead of turning the call into an error."""
+        so a failure is reported as a warning instead of turning the call into an error.
+        Runs in a thread: embedding and Qdrant calls are blocking."""
         try:
-            action()
+            await asyncio.to_thread(action)
             return None
         except Exception as e:
             return _index_failed(e)
@@ -134,7 +152,7 @@ def create_server(
         """Re-index an entity (class, individual or property) from its current state in the ontology."""
         try:
             for entry in await onto.ontology_entities(session["ontology_id"], [uri]):
-                embed.upsert_entity(entry)
+                await asyncio.to_thread(embed.upsert_entity, entry)
             return None
         except Exception as e:
             return _index_failed(e)
@@ -215,6 +233,7 @@ def create_server(
                         "chunk_ids": {
                             "type": "array",
                             "items": {"type": "string"},
+                            "maxItems": 100,
                             "description": "List of Qdrant point IDs to retrieve",
                         },
                     },
@@ -278,8 +297,8 @@ def create_server(
                             "items": {"type": "string"},
                             "description": "Alternative labels (rdfs:altLabel)",
                         },
-                        "language": {"type": "string", "description": "BCP-47 language tag (default: en)"},
-                        "source_chunk_id": {"type": "string", "description": "Qdrant point ID of the chunk this concept was extracted from"},
+                        "language": {"type": "string", "pattern": LANG_TAG_PATTERN, "description": "BCP-47 language tag (default: en)"},
+                        "source_chunk_id": {"type": "string", "pattern": CHUNK_ID_PATTERN, "description": "Qdrant point ID of the chunk this concept was extracted from"},
                     },
                     "required": ["label", "definition"],
                 },
@@ -355,7 +374,7 @@ def create_server(
                         "definition": {"type": "string"},
                         "aliases_add": {"type": "array", "items": {"type": "string"}},
                         "aliases_remove": {"type": "array", "items": {"type": "string"}},
-                        "language": {"type": "string"},
+                        "language": {"type": "string", "pattern": LANG_TAG_PATTERN},
                     },
                     "required": ["uri"],
                 },
@@ -385,8 +404,8 @@ def create_server(
                             "items": {"type": "string"},
                             "description": "Alternative labels (rdfs:altLabel)",
                         },
-                        "language": {"type": "string", "description": "BCP-47 language tag (default: en)"},
-                        "source_chunk_id": {"type": "string", "description": "Qdrant point ID of the source chunk"},
+                        "language": {"type": "string", "pattern": LANG_TAG_PATTERN, "description": "BCP-47 language tag (default: en)"},
+                        "source_chunk_id": {"type": "string", "pattern": CHUNK_ID_PATTERN, "description": "Qdrant point ID of the source chunk"},
                     },
                     "required": ["label", "class_uri"],
                 },
@@ -431,8 +450,8 @@ def create_server(
                             "description": "rdfs:range class URI (object) or XSD datatype URI (datatype)",
                         },
                         "parent_uri": {"type": "string", "description": "rdfs:subPropertyOf URI"},
-                        "language": {"type": "string"},
-                        "source_chunk_id": {"type": "string", "description": "Qdrant point ID of the chunk this property was extracted from"},
+                        "language": {"type": "string", "pattern": LANG_TAG_PATTERN},
+                        "source_chunk_id": {"type": "string", "pattern": CHUNK_ID_PATTERN, "description": "Qdrant point ID of the chunk this property was extracted from"},
                     },
                     "required": ["label", "type"],
                 },
@@ -536,7 +555,7 @@ def create_server(
                             "type": "string",
                             "description": "XSD datatype URI when is_literal=true, e.g. http://www.w3.org/2001/XMLSchema#integer",
                         },
-                        "source_chunk_id": {"type": "string", "description": "Qdrant point ID of the chunk this relation was extracted from"},
+                        "source_chunk_id": {"type": "string", "pattern": CHUNK_ID_PATTERN, "description": "Qdrant point ID of the chunk this relation was extracted from"},
                     },
                     "required": ["subject_uri", "property_uri", "object_value"],
                 },
@@ -712,7 +731,7 @@ def create_server(
                     "properties": {
                         "uri": {"type": "string", "description": "Seed term URI, from concept_search / "
                                                                  "property_search / *_semantic_search with include_seeds=true"},
-                        "source_chunk_id": {"type": "string", "description": "Qdrant point ID of the chunk that motivates the reuse"},
+                        "source_chunk_id": {"type": "string", "pattern": CHUNK_ID_PATTERN, "description": "Qdrant point ID of the chunk that motivates the reuse"},
                     },
                     "required": ["uri"],
                 },
@@ -729,7 +748,7 @@ def create_server(
                     "type": "object",
                     "properties": {
                         "seed_ids": {"type": "array", "items": {"type": "string"},
-                                     "description": "Ids of the seeds to use, e.g. ['fibo-be', 'sustaingraph']"},
+                                     "description": "Ids of the seeds to use, e.g. ['schema-org', 'my-domain']"},
                     },
                     "required": ["seed_ids"],
                 },
@@ -879,9 +898,11 @@ def create_server(
             types.Tool(
                 name="ontology_orphans",
                 description=(
-                    "Find classes and individuals with no relation to the rest of the ontology "
-                    "(nothing beyond their own type/label/definition triples). "
-                    "Call before finishing a session and connect or justify every isolated entity."
+                    "Find classes and individuals with no relation to the rest of the ontology: nothing "
+                    "points to them, and they have nothing but their declaration, labels, definition and "
+                    "provenance (an individual typed with a class, or a class with a parent, is connected). "
+                    "Connect one only when the source text says what it is or relates to: a wrong relation "
+                    "is worse than an orphan."
                 ),
                 inputSchema={
                     "type": "object",
@@ -974,6 +995,9 @@ def create_server(
             chunks: ChunkStore = session["chunks"]
             match name:
                 case "chunk_collection_switch":
+                    if arguments["collection"].startswith(f"{config.qdrant.index_prefix}_"):
+                        return _err(f"'{arguments['collection']}' is one of OLAF's semantic index "
+                                    "collections, not a chunk collection.")
                     fm = arguments.get("field_mapping")
                     session["chunks"] = chunks.for_collection(
                         arguments["collection"],
@@ -981,34 +1005,35 @@ def create_server(
                     )
                     return _text({
                         "collection": arguments["collection"],
-                        "chunks_total": session["chunks"].count_total(),
-                        "chunks_processed": session["chunks"].count_processed(),
+                        "chunks_total": await asyncio.to_thread(session["chunks"].count_total),
+                        "chunks_processed": await asyncio.to_thread(session["chunks"].count_processed),
                     })
 
                 case "chunk_list":
-                    return _text(chunks.list_chunks(
+                    return _text(await asyncio.to_thread(
+                        chunks.list_chunks,
                         doc_id=arguments.get("doc_id"),
                         status=arguments.get("status", "all"),
-                        limit=arguments.get("limit", 20),
+                        limit=_limit(arguments, 20, 500),
                         offset=arguments.get("offset"),
                     ))
 
                 case "chunk_read":
-                    chunk = chunks.get_chunk(arguments["chunk_id"])
+                    chunk = await asyncio.to_thread(chunks.get_chunk, arguments["chunk_id"])
                     return _text(chunk) if chunk else _err(f"Chunk not found: {arguments['chunk_id']}")
 
                 case "chunk_read_batch":
-                    return _text(chunks.get_chunks_batch(arguments["chunk_ids"]))
+                    return _text(await asyncio.to_thread(chunks.get_chunks_batch, arguments["chunk_ids"]))
 
                 case "chunk_mark_processed":
-                    ok = chunks.mark_processed(arguments["chunk_id"])
+                    ok = await asyncio.to_thread(chunks.mark_processed, arguments["chunk_id"])
                     return _text("ok" if ok else "failed")
 
                 case "concept_list":
                     return _text(await onto.concept_list(
                         oid,
                         root_only=arguments.get("root_only", False),
-                        limit=arguments.get("limit", 100),
+                        limit=_limit(arguments, 100, 1000),
                     ))
 
                 case "concept_create":
@@ -1022,7 +1047,7 @@ def create_server(
                         lang=arguments.get("language", "en"),
                         source_chunk_id=source_chunk_id,
                     )
-                    if result["created"] and embed and (warning := _index(lambda: embed.upsert_concept(
+                    if result["created"] and embed and (warning := await _index(lambda: embed.upsert_concept(
                         result["uri"], arguments["label"], arguments["definition"], source_chunk_id, kind="class"
                     ))):
                         result["warning"] = warning
@@ -1044,10 +1069,10 @@ def create_server(
                     seed_collections = None
                     if arguments.get("include_seeds", False):
                         prefix = _seed_collection_prefix(config)
-                        seed_collections = {c[len(prefix):]: c for c in embed.collections() if c.startswith(prefix)
+                        seed_collections = {c[len(prefix):]: c for c in await asyncio.to_thread(embed.collections) if c.startswith(prefix)
                                             and (session["seed_ids"] is None or c[len(prefix):] in session["seed_ids"])}
-                    return _text(embed.search_concepts(
-                        arguments["query"], arguments.get("top_k", 10), seed_collections,
+                    return _text(await asyncio.to_thread(
+                        embed.search_concepts, arguments["query"], arguments.get("top_k", 10), seed_collections,
                         properties=name == "property_semantic_search",
                     ))
 
@@ -1077,7 +1102,7 @@ def create_server(
                         lang=arguments.get("language", "en"),
                         source_chunk_id=source_chunk_id,
                     )
-                    if result["created"] and embed and (warning := _index(lambda: embed.upsert_concept(
+                    if result["created"] and embed and (warning := await _index(lambda: embed.upsert_concept(
                         result["uri"], arguments["label"], arguments.get("definition", ""), source_chunk_id,
                         kind="individual",
                     ))):
@@ -1087,7 +1112,7 @@ def create_server(
                 case "concept_merge":
                     await onto.concept_merge(oid, arguments["keep_uri"], arguments["merge_uri"])
                     if embed:
-                        if warning := (_index(lambda: embed.delete_concept(arguments["merge_uri"]))
+                        if warning := (await _index(lambda: embed.delete_concept(arguments["merge_uri"]))
                                        or await _reindex(arguments["keep_uri"])):
                             return _text({"status": "ok", "warning": warning})
                     return _text("ok")
@@ -1169,11 +1194,11 @@ def create_server(
                         subject_uri=arguments.get("subject_uri"),
                         property_uri=arguments.get("property_uri"),
                         object_uri=arguments.get("object_uri"),
-                        limit=arguments.get("limit", 20),
+                        limit=_limit(arguments, 20, 1000),
                     ))
 
                 case "restriction_add":
-                    bnode = await onto.restriction_add(
+                    await onto.restriction_add(
                         oid,
                         class_uri=arguments["class_uri"],
                         property_uri=arguments["property_uri"],
@@ -1182,7 +1207,13 @@ def create_server(
                         cardinality=arguments.get("cardinality"),
                         is_literal_value=arguments.get("is_literal_value", False),
                     )
-                    return _text({"restriction_bnode": bnode})
+                    # Restrictions are blank nodes: they are identified by these terms, which
+                    # are also what restriction_delete takes.
+                    return _text({"status": "added", "restriction": {
+                        k: arguments[k] for k in
+                        ("class_uri", "property_uri", "restriction_type", "value", "cardinality")
+                        if arguments.get(k) is not None
+                    }})
 
                 case "restriction_delete":
                     return _text(await onto.restriction_delete(
@@ -1196,7 +1227,7 @@ def create_server(
 
                 case "entity_delete":
                     result = await onto.entity_delete(oid, arguments["uri"])
-                    if embed and (warning := _index(lambda: embed.delete_concept(arguments["uri"]))):
+                    if embed and (warning := await _index(lambda: embed.delete_concept(arguments["uri"]))):
                         result["warning"] = warning
                     return _text(result)
 
@@ -1276,8 +1307,8 @@ def create_server(
                 case "ontology_summary":
                     summary = await onto.summary(oid)
                     try:
-                        summary["chunks_total"] = chunks.count_total()
-                        summary["chunks_processed"] = chunks.count_processed()
+                        summary["chunks_total"] = await asyncio.to_thread(chunks.count_total)
+                        summary["chunks_processed"] = await asyncio.to_thread(chunks.count_processed)
                     except Exception as e:
                         summary["chunks_warning"] = f"Qdrant unavailable: {e}"
                     return _text(summary)
@@ -1287,7 +1318,7 @@ def create_server(
                                                        seed_ids=session["seed_ids"]))
 
                 case "ontology_orphans":
-                    return _text(await onto.orphans(oid, limit=arguments.get("limit", 100)))
+                    return _text(await onto.orphans(oid, limit=_limit(arguments, 100, 1000)))
 
                 case "ontology_check":
                     report: dict[str, Any] = {}
@@ -1301,7 +1332,7 @@ def create_server(
                             report["reasoner"] = {"error": str(e)}
                     else:
                         report["reasoner"] = {"error": "Reasoner disabled in config ([reasoner] enabled = false)"}
-                    report["integrity"] = await onto.integrity_checks(oid, limit=arguments.get("limit", 50))
+                    report["integrity"] = await onto.integrity_checks(oid, limit=_limit(arguments, 50, 1000))
                     r = report["reasoner"]
                     report["issues"] = (
                         (0 if r.get("consistent", True) else 1)
@@ -1342,7 +1373,7 @@ def create_server(
                     return _text({"count": len(triples), "materialized": len(stored), "inferences": items})
 
                 case "sparql_query":
-                    limit = max(1, min(int(arguments.get("limit", 100)), 1000))
+                    limit = _limit(arguments, 100, 1000)
                     return _text(await onto.sparql_query(arguments["query"], limit=limit))
 
                 case _:
@@ -1354,40 +1385,87 @@ def create_server(
     return server
 
 
-def _make_sse_app(config: Config):
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _allowed_hosts() -> list[str]:
+    """Host header values accepted by the SSE server: loopback, plus OLAF_ALLOWED_HOSTS
+    (comma-separated, e.g. "olaf.example.com,10.0.0.5:8000"). A host without a port is
+    accepted on any port."""
+    extra = [h.strip() for h in os.environ.get("OLAF_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    hosts: list[str] = []
+    for host in (*_LOOPBACK_HOSTS, *extra):
+        hosts.append(host)
+        if not re.search(r":\d+$", host):
+            hosts.append(f"{host}:*")
+    return hosts
+
+
+class _BearerAuth:
+    """ASGI middleware: every HTTP request must carry `Authorization: Bearer <token>`."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            import hmac
+            supplied = dict(scope.get("headers") or []).get(b"authorization", b"")
+            if not hmac.compare_digest(supplied, self._expected):
+                from starlette.responses import PlainTextResponse
+                response = PlainTextResponse(
+                    "Unauthorized", status_code=401, headers={"WWW-Authenticate": "Bearer"})
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _make_sse_app(config: Config, auth_token: str | None = None):
     from mcp.server.sse import SseServerTransport
+    from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
     from starlette.routing import Mount, Route
 
-    onto = OntologyStore(url=config.oxigraph.url)
-    qdrant = QdrantClient(url=config.qdrant.url, api_key=config.qdrant.api_key)
-    chunks = ChunkStore(
-        config.qdrant.url, config.qdrant.collection, config.qdrant.field_mapping,
-        config.ontology.ontology_id, config.qdrant.api_key,
-    )
+    onto, qdrant, chunks = _make_clients(config)
 
     @asynccontextmanager
     async def lifespan(app):
-        await onto.bootstrap(config.ontology.ontology_id, config.ontology.base_uri, config.ontology.name)
-        await _preload_embeddings(config)
+        await _bootstrap(config, onto)
         yield
 
-    transport = SseServerTransport("/messages/")
+    hosts = _allowed_hosts()
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"{scheme}://{host}" for host in hosts for scheme in ("http", "https")],
+    )
+    transport = SseServerTransport("/messages/", security_settings=security)
+
+    async def _already_sent(scope, receive, send):
+        """The transport writes the response itself: nothing left for Starlette to send."""
 
     async def handle_sse(request):
         server = create_server(config, onto=onto, qdrant=qdrant, chunks=chunks)
-        async with transport.connect_sse(
-            request.scope, request.receive, request._send
-        ) as streams:
-            await server.run(streams[0], streams[1], server.create_initialization_options())
+        try:
+            async with transport.connect_sse(
+                request.scope, request.receive, request._send
+            ) as streams:
+                await server.run(streams[0], streams[1], server.create_initialization_options())
+        except ValueError as e:
+            # Host / Origin rejected: the transport has already answered 421 / 403.
+            if str(e) != "Request validation failed":
+                raise
+        return _already_sent
 
-    return Starlette(
+    app = Starlette(
         lifespan=lifespan,
         routes=[
             Route("/sse", endpoint=handle_sse),
             Mount("/messages/", app=transport.handle_post_message),
         ],
     )
+    return _BearerAuth(app, auth_token) if auth_token else app
 
 
 async def _run() -> None:
@@ -1396,9 +1474,13 @@ async def _run() -> None:
 
     if transport == "sse":
         import uvicorn
-        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        host = os.environ.get("MCP_HOST", "127.0.0.1")
         port = int(os.environ.get("MCP_PORT", "8000"))
-        app = _make_sse_app(config)
+        token = os.environ.get("OLAF_AUTH_TOKEN") or None
+        if not token and host not in ("127.0.0.1", "localhost", "::1"):
+            print(f"WARNING: listening on {host} without authentication — anyone who can reach "
+                  "this port can modify every ontology. Set OLAF_AUTH_TOKEN.", file=sys.stderr)
+        app = _make_sse_app(config, auth_token=token)
         uv_config = uvicorn.Config(app, host=host, port=port, log_level="info")
         uv_server = uvicorn.Server(uv_config)
         await uv_server.serve()
@@ -1420,9 +1502,9 @@ def _exit_unless_orphan(qdrant: QdrantClient, collection: str, error: ValueError
     otherwise report the error and exit with a failure status."""
     if qdrant.collection_exists(collection):
         qdrant.delete_collection(collection)
-        print(f"{error} Collection Qdrant orpheline '{collection}' supprimée.")
+        print(f"{error} Removed orphan Qdrant collection '{collection}'.")
         return
-    print(f"Erreur : {error}", file=sys.stderr)
+    print(f"Error: {error}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -1449,7 +1531,7 @@ def _cmd_drop(argv: list[str]) -> None:
             return
         if qdrant.collection_exists(collection):
             qdrant.delete_collection(collection)
-        print(f"Ontologie '{ontology_id}' supprimée (graphe Oxigraph et collection Qdrant).")
+        print(f"Ontology '{ontology_id}' dropped (Oxigraph graph and Qdrant collection).")
     asyncio.run(_inner())
 
     for collection in args.collection:
@@ -1457,7 +1539,7 @@ def _cmd_drop(argv: list[str]) -> None:
             config.qdrant.url, collection, config.qdrant.field_mapping, ontology_id, config.qdrant.api_key,
         )
         count = chunks.reset_processed()
-        print(f"Statut retiré de {count} chunk(s) de la collection '{collection}'.")
+        print(f"Removed the status of {count} chunk(s) in collection '{collection}'.")
 
 
 def _cmd_drop_seed(seed_id: str) -> None:
@@ -1466,14 +1548,9 @@ def _cmd_drop_seed(seed_id: str) -> None:
         onto = await _make_onto(config)
         try:
             seed_graph(seed_id)
-        except ValueError:  # loaded before ids were checked: could not be indexed, no collection
-            try:
-                await onto.seed_drop(seed_id)
-            except ValueError as e:
-                print(f"Erreur : {e}", file=sys.stderr)
-                sys.exit(1)
-            print(f"Seed '{seed_id}' supprimée (graphe Oxigraph).")
-            return
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         qdrant = QdrantClient(url=config.qdrant.url, api_key=config.qdrant.api_key)
         collection = _seed_collection_prefix(config) + seed_id
         try:
@@ -1483,7 +1560,7 @@ def _cmd_drop_seed(seed_id: str) -> None:
             return
         if qdrant.collection_exists(collection):
             qdrant.delete_collection(collection)
-        print(f"Seed '{seed_id}' supprimée (graphe Oxigraph et collection Qdrant).")
+        print(f"Seed '{seed_id}' dropped (Oxigraph graph and Qdrant collection).")
     asyncio.run(_inner())
 
 
@@ -1508,18 +1585,18 @@ def _cmd_load_seed(argv: list[str]) -> None:
                 data = f.read()
             result = await onto.seed_load(seed_id=args.seed_id, content=data, fmt=args.format,
                                           source_name=args.source)
-        print(f"Seed '{result['seed_id']}' chargée dans {result['graph_uri']} "
-              f"({result['triples_loaded']} triplets, {result['format']}).")
+        print(f"Seed '{result['seed_id']}' loaded into {result['graph_uri']} "
+              f"({result['triples_loaded']} triples, {result['format']}).")
         if args.no_index:
             return
         if not config.embedding.enabled:
-            print("Embeddings désactivés dans la config : seed non indexée dans Qdrant.", file=sys.stderr)
+            print("Embeddings are disabled in the config: seed not indexed in Qdrant.", file=sys.stderr)
             return
         qdrant = QdrantClient(url=config.qdrant.url, api_key=config.qdrant.api_key)
         collection = _seed_collection_prefix(config) + result["seed_id"]
         embed = EmbeddingService(config.embedding.model, qdrant, collection)
         count = await _index_seed(onto, embed, config, result["seed_id"])
-        print(f"{count} entité(s) indexé(s) dans la collection Qdrant '{collection}'.")
+        print(f"Indexed {count} entities in Qdrant collection '{collection}'.")
     asyncio.run(_inner())
 
 
@@ -1528,7 +1605,7 @@ def _cmd_reindex(ontology_ids: list[str]) -> None:
     async def _inner():
         config = Config.load()
         if not config.embedding.enabled:
-            print("Embeddings désactivés dans la config ([embedding] enabled = false).", file=sys.stderr)
+            print("Embeddings are disabled in the config ([embedding] enabled = false).", file=sys.stderr)
             sys.exit(1)
         onto = await _make_onto(config)
         errors = []
@@ -1538,7 +1615,7 @@ def _cmd_reindex(ontology_ids: list[str]) -> None:
             except ValueError as e:
                 errors.append(str(e))
         if errors:  # checked before indexing anything, so that no empty collection is created
-            print("Erreur : " + " ".join(errors), file=sys.stderr)
+            print("Error: " + " ".join(errors), file=sys.stderr)
             sys.exit(1)
         qdrant = QdrantClient(url=config.qdrant.url, api_key=config.qdrant.api_key)
         embed = None
@@ -1548,8 +1625,8 @@ def _cmd_reindex(ontology_ids: list[str]) -> None:
             entities = await onto.ontology_entities(ontology_id)
             count = await asyncio.to_thread(embed.index_collection, collection, entities)
             kinds = {k: sum(e["kind"] == k for e in entities) for k in ("class", "individual", "property")}
-            print(f"Ontologie '{ontology_id}' : {count} entité(s) indexée(s) dans '{collection}' "
-                  f"({kinds['class']} classes, {kinds['individual']} individus, {kinds['property']} propriétés).")
+            print(f"Ontology '{ontology_id}': indexed {count} entities in '{collection}' "
+                  f"({kinds['class']} classes, {kinds['individual']} individuals, {kinds['property']} properties).")
     asyncio.run(_inner())
 
 
@@ -1558,7 +1635,7 @@ def _cmd_index_seed(seed_ids: list[str]) -> None:
     async def _inner():
         config = Config.load()
         if not config.embedding.enabled:
-            print("Embeddings désactivés dans la config ([embedding] enabled = false).", file=sys.stderr)
+            print("Embeddings are disabled in the config ([embedding] enabled = false).", file=sys.stderr)
             sys.exit(1)
         onto = await _make_onto(config)
         ids = seed_ids or [s["id"] for s in await onto.seed_list()]
@@ -1571,10 +1648,10 @@ def _cmd_index_seed(seed_ids: list[str]) -> None:
                 await onto.require_seed(seed_id)  # before EmbeddingService, which creates the collection
                 embed = embed or EmbeddingService(config.embedding.model, qdrant, collection)
                 count = await _index_seed(onto, embed, config, seed_id)
-                print(f"Seed '{seed_id}' : {count} entité(s) indexé(s) dans '{collection}'.")
+                print(f"Seed '{seed_id}': indexed {count} entities in '{collection}'.")
             except Exception as e:
                 failed = True
-                print(f"Seed '{seed_id}' non indexée : {e}", file=sys.stderr)
+                print(f"Seed '{seed_id}' not indexed: {e}", file=sys.stderr)
         if failed:
             sys.exit(1)
     asyncio.run(_inner())
@@ -1593,8 +1670,27 @@ def _cmd_reset_chunks(argv: list[str]) -> None:
     ontology_id = args.ontology or config.ontology.ontology_id
     chunks = ChunkStore(config.qdrant.url, collection, config.qdrant.field_mapping, ontology_id, config.qdrant.api_key)
     count = chunks.reset_processed(args.doc_id)
-    scope = f"du document '{args.doc_id}' " if args.doc_id else ""
-    print(f"{count} chunk(s) {scope}de la collection '{collection}' remis en attente pour l'ontologie '{ontology_id}'.")
+    scope = f" of document '{args.doc_id}'" if args.doc_id else ""
+    print(f"Reset {count} chunk(s){scope} in collection '{collection}' to pending for ontology '{ontology_id}'.")
+
+
+_USAGE = """\
+usage: olaf [command]
+
+Without a command, runs the MCP server (MCP_TRANSPORT=stdio, the default, or sse).
+
+commands:
+  drop <ontology_id> [--collection C]   drop an ontology (Oxigraph graph + Qdrant index)
+  load-seed <url|file> [--id ID]        load a seed ontology and index it
+  drop-seed <seed_id>                   drop a seed
+  index-seed [seed_id ...]              (re)index seeds in Qdrant (all if none given)
+  reindex <ontology_id> [...]           rebuild ontologies' semantic index
+  reset-chunks [doc_id] [--collection C] [--ontology O]
+                                        mark chunks as pending again
+
+environment (sse): MCP_HOST (default 127.0.0.1), MCP_PORT (default 8000),
+  OLAF_AUTH_TOKEN (require "Authorization: Bearer <token>"), OLAF_ALLOWED_HOSTS
+  (extra accepted Host headers, comma-separated)."""
 
 
 def main() -> None:
@@ -1618,8 +1714,11 @@ def main() -> None:
                 _cmd_reindex(sys.argv[2:])
             case "reset-chunks":
                 _cmd_reset_chunks(sys.argv[2:])
-            case _:
-                asyncio.run(_run())
+            case "-h" | "--help" | "help":
+                print(_USAGE)
+            case other:
+                print(f"Unknown command {other!r}.\n\n{_USAGE}", file=sys.stderr)
+                sys.exit(2)
     else:
         asyncio.run(_run())
 

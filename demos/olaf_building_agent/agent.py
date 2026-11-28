@@ -27,8 +27,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_common import LoopSettings, ToolLoop, logger, run, select_context, setup_logging  # noqa: E402
-
+from agent_common import LoopSettings, ToolLoop, logger, olaf_headers, run, select_context, setup_logging  # noqa: E402
 from prompts import BATCH_PROMPT, SYSTEM_PROMPT  # noqa: E402
 
 # Steps done by the code itself (session context, reading/marking chunks, export) or by
@@ -53,8 +52,8 @@ SELECT ?p (SAMPLE(?l) AS ?label) (SAMPLE(?t) AS ?type) (SAMPLE(?d) AS ?domain) (
 }} GROUP BY ?p
 """
 
-# General classes of the seeds — those with several subclasses there (LegalEntity, Polity,
-# Loan…): the candidate parents of the ontology's new classes. Only classes the seed declares,
+# General classes of the seeds — those with several subclasses there (Organization, Person,
+# Event…): the candidate parents of the ontology's new classes. Only classes the seed declares,
 # which seed_reuse accepts.
 _SEED_PARENTS_QUERY = """
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
@@ -225,8 +224,9 @@ class BuildingAgent:
         await self.extract()
 
         if self.export_path:
+            turtle = await self._call("ontology_export")  # before opening: a failure leaves no empty file
             with open(self.export_path, "w", encoding="utf-8") as f:
-                f.write(await self._call("ontology_export"))
+                f.write(turtle)
             logger.info("Ontology exported to %s", self.export_path)
 
         summary = json.loads(await self._call("ontology_summary"))
@@ -245,7 +245,7 @@ async def main_async(config: dict) -> None:
     olaf_url = config["olaf"]["url"]
     logger.info("Connecting to OLAF at %s", olaf_url)
 
-    async with sse_client(olaf_url) as (read, write):
+    async with sse_client(olaf_url, headers=olaf_headers(config["olaf"])) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             await select_context(session, config["olaf"], create=True)

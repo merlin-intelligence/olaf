@@ -1,9 +1,10 @@
 services:
   oxigraph:
-    image: ghcr.io/oxigraph/oxigraph:latest
+    image: ghcr.io/oxigraph/oxigraph:0.5.13
     command: serve --location /data --bind 0.0.0.0:7878
     ports:
-      - "7878:7878"
+      # Oxigraph has no authentication: only reachable from this machine.
+      - "127.0.0.1:7878:7878"
     volumes:
       - oxigraph_data:/data
     restart: unless-stopped
@@ -11,14 +12,16 @@ services:
   olaf:
     build: .
     # Host networking: lets this container reach services bound to the host's
-    # 127.0.0.1 (e.g. a Qdrant instance listening only on loopback) — `ports` and
-    # `extra_hosts` are then ignored/unneeded. Requires config.toml to use
-    # localhost instead of service names (e.g. [oxigraph].url = "http://localhost:7878").
+    # 127.0.0.1 (Oxigraph above, or a Qdrant instance listening only on loopback).
+    # config.toml must therefore use localhost URLs (e.g. [oxigraph].url = "http://localhost:7878").
     network_mode: host
     environment:
       MCP_TRANSPORT: sse
-      MCP_HOST: "0.0.0.0"
+      MCP_HOST: "127.0.0.1"   # to expose OLAF on the network, set 0.0.0.0 AND OLAF_AUTH_TOKEN
       MCP_PORT: "8000"
+      OLAF_AUTH_TOKEN: ${OLAF_AUTH_TOKEN:-}
+      OLAF_ALLOWED_HOSTS: ${OLAF_ALLOWED_HOSTS:-}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
     volumes:
       - ./config.toml:/app/config.toml:ro
       - olaf_models:/models            # embedding model cache (downloaded once)

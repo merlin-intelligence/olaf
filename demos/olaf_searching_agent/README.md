@@ -6,7 +6,7 @@ Conversational agent that answers natural-language questions over an OLAF ontolo
 
 ```
 question ──▶ agent.py ──SSE──▶ OLAF MCP server ──SPARQL──▶ Oxigraph (ontology)
-                │                               ──────────▶ Qdrant (chunks + concept vectors)
+                │                               ──HTTP────▶ Qdrant (chunks + concept vectors)
 LiteLLM ──API──▶ Claude / OpenAI / Ollama
                 │
 answer   ◀──────┘
@@ -24,13 +24,13 @@ The conversation is kept between questions, so follow-ups such as "and which of 
 
 ### Read-only access
 
-The agent shows the LLM only the read-only OLAF tools: `chunk_list`, `chunk_read`, `chunk_read_batch`, `concept_list`, `concept_get`, `concept_search`, `concept_semantic_search`, `property_get`, `property_search`, `property_semantic_search`, `relation_search`, `relation_sources`, `seed_list`, `seed_term_get`, `ontology_list`, `ontology_summary`, `ontology_export` and `sparql_query`. If the LLM calls any other tool, the agent refuses the call. `sparql_query` refuses updates on its own (only `SELECT` / `ASK` / `CONSTRUCT` / `DESCRIBE`), and Oxigraph's `/query` endpoint cannot run them anyway.
+The agent shows the LLM only the 18 read-only OLAF tools: `chunk_list`, `chunk_read`, `chunk_read_batch`, `concept_list`, `concept_get`, `concept_search`, `concept_semantic_search`, `property_get`, `property_search`, `property_semantic_search`, `relation_search`, `relation_sources`, `seed_list`, `seed_term_get`, `ontology_list`, `ontology_summary`, `ontology_export` and `sparql_query`. If the LLM calls any other tool, the agent refuses the call. `sparql_query` refuses updates on its own (only `SELECT` / `ASK` / `CONSTRUCT` / `DESCRIBE`), and Oxigraph's `/query` endpoint cannot run them anyway.
 
 ## Prerequisites
 
-- An OLAF MCP server in SSE mode that includes the `sparql_query` tool (see the root `docker-compose.yml`)
-- An ontology built with [`olaf_building_agent`](../olaf_building_agent/), so that source chunks are linked
-- An API key for your LLM. SPARQL generation works much better with a strong model (Claude Sonnet or GPT-4o class).
+- An OLAF MCP server running in SSE mode (see [Deployment](../../README.md#deployment) in the root README)
+- An ontology built with [`olaf_building_agent`](../olaf_building_agent/) (or any OLAF ontology with `source_chunk_id`s), so that source chunks are linked
+- An API key for your LLM. SPARQL generation works much better with a strong model (Claude Sonnet or GPT-5 class).
 
 ## Setup
 
@@ -38,85 +38,71 @@ The agent shows the LLM only the read-only OLAF tools: `chunk_list`, `chunk_read
 cd demos/olaf_searching_agent
 pip install -r requirements.txt
 cp config.example.toml config.toml   # then edit config.toml
-export ANTHROPIC_API_KEY=sk-ant-...
+export ANTHROPIC_API_KEY=...         # or source the repository's .env (see demos/README.md)
 ```
 
 ## Configuration (`config.toml`)
 
+The essential keys of [`config.example.toml`](config.example.toml):
+
 ```toml
 [olaf]
-url         = "http://localhost:8000/sse"   # OLAF SSE endpoint
-ontology_id = "demo"                        # ontology to search
-collection  = "chunks"                      # collection it was built from (default: server's)
+url         = "http://localhost:8000/sse"   # OLAF MCP server (SSE endpoint)
+ontology_id = "demo"                        # ontology to search — it must exist
+collection  = "chunks"                      # Qdrant collection it was built from, to read source chunks
+# seed_ids  = ["schema-org", "my-domain"]   # seeds to use, by id (omit: every loaded seed; []: none)
+# auth_token_env = "OLAF_AUTH_TOKEN"        # if the server requires a token (see demos/README.md)
 
 [litellm]
-model       = "claude-sonnet-4-6"
-max_tokens  = 4096
-temperature = 0
+model = "anthropic/claude-sonnet-4-6"       # writing correct SPARQL benefits from a strong model
 
 [agent]
-max_iterations        = 20     # LLM ↔ tool rounds per question, then a forced final answer
-max_tool_result_chars = 20000  # truncate large tool results before sending them to the LLM
-keep_recent_turns     = 4      # older tool results are cut to a preview of…
-pruned_result_chars   = 500    # …this many characters
-show_sparql           = true   # print generated SPARQL to stderr
-log_level             = "INFO"
+show_sparql = true   # print every generated SPARQL query (stderr); also --show-sparql / --no-show-sparql
 ```
 
-### OpenAI-compatible providers (Scaleway…)
-
-Scaleway Generative APIs expose an OpenAI-compatible endpoint. To use one, prefix the model with `openai/`, set `api_base`, and set `api_key_env` to the name of the environment variable that holds the key:
-
-```toml
-[litellm]
-model       = "openai/llama-3.3-70b-instruct"   # a model from the Scaleway catalogue that supports tool calling
-api_base    = "https://api.scaleway.ai/v1"
-api_key_env = "SCW_SECRET_KEY"
-```
-
-```bash
-export SCW_SECRET_KEY=...   # IAM API key secret
-```
-
-The agent does not read `.env` files: export the variable in the shell that runs it.
-
-When the provider answers HTTP 429 (rate limit), the call is retried after 15 s, 30 s, then 60 s, up to `[litellm] rate_limit_retries` times (default 6). Timeouts, connection errors and 5xx answers are retried too, after 10 s, up to `[litellm] transient_retries` times (default 2) — if timeouts keep coming back, the model is too slow for the work asked per call: raise `timeout`, or use a faster model.
+`config.example.toml` also lists, commented out with their defaults, the advanced keys: `max_iterations` (20 LLM ↔ tool rounds per question, then it answers with what it has), `max_tool_result_chars` (20000), `keep_recent_turns` (4), `pruned_result_chars` (500) and `log_level`. For other LLM providers and retries, see [`demos/README.md`](../README.md#llm-provider-litellm).
 
 ## Running
 
 ```bash
 python agent.py                                    # interactive session
-python agent.py -q "Quels instruments financent des projets d'énergie renouvelable ?"
+python agent.py -q "Which organisations are mentioned as partners?"   # one question, then exit (--question)
 python agent.py --no-show-sparql --log-level WARNING
 python agent.py --config my.toml
 ```
+
+The agent answers in the language of the question: you can ask in another language than the ontology's labels, it searches with terms in the ontology's language.
 
 In the interactive session, `/reset` starts a new conversation and `exit` (or Ctrl-D) quits.
 
 Tool calls and generated SPARQL go to stderr. The answer goes to stdout:
 
 ```
+11:32:01 INFO     Connecting to OLAF at http://localhost:8000/sse
 11:32:01 INFO     Active ontology: demo
-11:32:01 INFO     Loaded 16 read-only OLAF tools.
+11:32:01 INFO     Chunk collection: chunks (120/120 processed)
+11:32:01 INFO     Seeds: schema-org, my-domain
+11:32:01 INFO     Loaded 18 read-only OLAF tools.
+OLAF searching agent — ask a question ('/reset' to start over, 'exit' to quit).
 
-> Quels instruments financent des projets d'énergie renouvelable ?
-11:32:03 INFO     Tool call: concept_search(query='renewable energy')
-11:32:03 INFO     Tool call: concept_semantic_search(query='instrument financing renewable energy projects')
-11:32:06 INFO     Tool call: sparql_query(query='PREFIX rdfs: <…> SELECT ?instr ?label WHERE { GRAPH…')
+> Which organisations are mentioned as partners?
+11:32:03 INFO     Tool call: concept_search(query='partner')
+11:32:03 INFO     Tool call: concept_semantic_search(query='partner organization')
+11:32:06 INFO     Tool call: sparql_query(query='PREFIX rdfs: <…> SELECT ?org ?label WHERE { GRAPH…')
 ┌── SPARQL ──────────────────────────────────────────────────
 │ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-│ SELECT DISTINCT ?instr ?label WHERE {
-│   GRAPH <urn:olaf:demo> { ?instr <http://olaf.local/ontology#funds> ?p . … }
+│ SELECT DISTINCT ?org ?label WHERE {
+│   GRAPH <urn:olaf:demo> { ?org <http://olaf.local/ontology#isPartnerOf> ?x . … }
 │ }
 └────────────────────────────────────────────────────────────
 11:32:09 INFO     Tool call: chunk_read_batch(chunk_ids="['0001b051-4dde-41f0-b713-d37b87391b31', …]")
 
-Deux types d'instruments financent des projets d'énergie renouvelable : …
+Three organisations are mentioned as partners: …
 ```
 
 ## The `sparql_query` tool
 
-This tool was added to the OLAF server for this demo, and any MCP client can use it. Its input is `query` plus an optional `limit` (100 rows by default, 1000 at most). What it returns depends on the query form:
+`sparql_query` is a regular OLAF tool: any MCP client can use it. Its input is `query` plus an optional `limit` (100 rows by default, 1000 at most). What it returns depends on the query form:
 
 | Query form | Result |
 |---|---|
@@ -124,4 +110,4 @@ This tool was added to the OLAF server for this demo, and any MCP client can use
 | `ASK` | `{form, boolean}` |
 | `CONSTRUCT` / `DESCRIBE` | `{form, turtle, truncated}` |
 
-There is no implicit default graph: queries must target `GRAPH <urn:olaf:{ontology_id}>` or the seed graphs `urn:olaf:seed:*`. When Oxigraph rejects a query, its syntax error is passed back as is, so the LLM can fix the query.
+There is no implicit default graph: queries must target `GRAPH <urn:olaf:{ontology_id}>` or the seed graphs `urn:olaf:seed:*`. Federated `SERVICE` clauses are rejected. Note that a query can read **every** graph in the store — all ontologies and seeds, not only the session's — so sessions are not isolated for reads. When Oxigraph rejects a query, its syntax error is passed back as is, so the LLM can fix the query.

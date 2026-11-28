@@ -1,11 +1,12 @@
 from __future__ import annotations
+
+import uuid
 from datetime import datetime, timezone
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from .config import FieldMapping
-
 
 
 class ChunkStore:
@@ -58,6 +59,17 @@ class ChunkStore:
             return int(chunk_id)
         except ValueError:
             return chunk_id
+
+    def _canonical_id(self, chunk_id: str | int) -> str:
+        """The id as Qdrant returns it ("007" → "7", uppercase / unhyphenated UUID →
+        lowercase hyphenated), to match requested ids with retrieved points."""
+        parsed = self._parse_id(str(chunk_id))
+        if isinstance(parsed, int):
+            return str(parsed)
+        try:
+            return str(uuid.UUID(parsed))
+        except ValueError:
+            return parsed
 
     def list_chunks(
         self,
@@ -115,10 +127,10 @@ class ChunkStore:
             with_payload=True,
             with_vectors=False,
         )
-        by_str_id = {str(p.id): p for p in results}
+        by_id = {self._canonical_id(p.id): p for p in results}
         output = []
         for cid in chunk_ids:
-            point = by_str_id.get(cid)
+            point = by_id.get(self._canonical_id(cid))
             if point is None:
                 output.append({"id": cid, "error": "not found"})
             else:

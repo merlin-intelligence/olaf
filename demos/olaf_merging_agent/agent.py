@@ -41,8 +41,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_common import completion, logger, run, select_context, setup_logging, tool_text  # noqa: E402
-
+from agent_common import completion, logger, olaf_headers, run, select_context, setup_logging, tool_text  # noqa: E402
 from prompts import SYSTEM_PROMPT, TASK_PROMPT  # noqa: E402
 
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -62,6 +61,11 @@ SKOS_MATCH = {"equivalent": "skos:exactMatch", "narrower": "skos:narrowMatch", "
 
 def _local(uri: str) -> str:
     return re.split(r"[#/]", uri.rstrip("#/"))[-1]
+
+
+def _namespace(uri: str) -> str:
+    """The URI up to its last '#' or '/' included: hash and slash namespaces alike."""
+    return uri[: max(uri.rfind("#"), uri.rfind("/")) + 1]
 
 
 @dataclass
@@ -151,7 +155,7 @@ class MergingAgent:
                 # Seed terms both reuse are the same entity already.
                 self.other = {u: e for u, e in entities.items() if u not in self.reference}
                 for old, new in result["renamed"].items():
-                    clash = new.rsplit("#", 1)[0] + "#" + old.rsplit("#", 1)[1]
+                    clash = _namespace(new) + _local(old)
                     if clash in self.reference:
                         self.same_name[new] = clash
 
@@ -456,8 +460,9 @@ class MergingAgent:
         if self.check:
             await self.final_check()
         if self.export_path:
+            turtle = await self._call("ontology_export")  # before opening: a failure leaves no empty file
             with open(self.export_path, "w", encoding="utf-8") as f:
-                f.write(await self._call("ontology_export"))
+                f.write(turtle)
             logger.info("Merged ontology exported to %s", self.export_path)
 
 
@@ -470,7 +475,7 @@ async def main_async(config: dict) -> None:
 
     # The import re-indexes the whole ontology, and the reasoner can take a while: don't let
     # the SSE stream time out.
-    async with sse_client(olaf_url, sse_read_timeout=900) as (read, write):
+    async with sse_client(olaf_url, headers=olaf_headers(config["olaf"]), sse_read_timeout=900) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             await MergingAgent(session, config).run()
