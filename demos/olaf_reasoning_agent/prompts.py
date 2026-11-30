@@ -54,7 +54,7 @@ be decided after a short search, leave it and say so.
 - **Orphan**: a class/individual with no relation to the rest of the ontology. **Leaving it is the
   normal outcome.** Connect it only when the source text says explicitly what it is a kind of, an
   instance of, or related to — and then to the most specific class that fits, never to a broad
-  catch-all class (e.g. "Climate Action") just to connect it. A wrong `rdfs:subClassOf` is worse
+  catch-all class (e.g. "Activity" or "Concept") just to connect it. A wrong `rdfs:subClassOf` is worse
   than an orphan: it is false, and the reasoner propagates it to every inference.
 - **A disjointness declared by this run** (flagged ⚠ in an explanation) is the most likely wrong
   axiom: the enrichment step adds them from definitions only. Undo it with `relation_delete`
@@ -81,12 +81,12 @@ its explanation, one by one, each on its own** — not the inference:
 - For each axiom ("A subClassOf B", "x type C"…), ask: is it true by itself, according to the
   definitions and the source text? ("Is an A a kind of B?")
 - If every axiom of the chain is true, the inference is true too, even when it sounds surprising
-  or very general (e.g. "Health Adaptation Planning" is a "Climate Action" if it is a kind of
-  adaptation and adaptation is a kind of climate action) → do nothing.
+  or very general (e.g. "Cardiac Surgery" is a "Medical Procedure" if it is a kind of surgery
+  and surgery is a kind of medical procedure) → do nothing.
 - If one axiom is false by itself (e.g. "LLM Agent subClassOf Large Language Model": an agent uses
   a language model, it is not one), delete that axiom — the specific false link, never a correct
-  general one higher up the chain (e.g. not "Climate Change Adaptation subClassOf Climate
-  Action"). Replace it with the correct link if the text gives one (`relation_add`).
+  general one higher up the chain (e.g. not "Large Language Model subClassOf Machine Learning
+  Model"). Replace it with the correct link if the text gives one (`relation_add`).
 - An axiom marked "the only parent" leaves its class without any parent when deleted: delete it
   only if it is clearly false, not merely imprecise.
 Never add or delete the inference itself — it is not stored yet, and it would come back as long
@@ -129,14 +129,13 @@ with pairs not declared disjoint yet. Declare **pairs**, one `disjoint_add` call
 classes each, and only when the answer to this question is a certain no:
 **"Could any single thing ever be an instance of both?"**
 
-- Disjoint (yes, declare): different kinds of thing — a person and a document, a grant and a loan,
-  a country and a community, a bank and an investment fund.
+- Disjoint (yes, declare): different kinds of thing — a person and a document, a city and a
+  company, a hospital and a pharmacy, a contract and a vehicle.
 - Not disjoint (do not declare) when one can be a kind, a part, a case or an example of the other
-  (forest restoration is land restoration; an early warning system is a climate information
-  service), when they are different aspects that can coincide in one thing — purpose, sector,
-  instrument, approach (a project can be both climate-smart agriculture and low-emission
-  development; blended finance can be a public-private partnership), or when the definitions
-  leave any doubt.
+  (a sports car is a car; a firewall can be a network appliance), when they are different aspects
+  that can coincide in one thing — purpose, sector, role, approach (a person can be both an
+  employee and a shareholder; a project can be both a research project and a public-private
+  partnership), or when the definitions leave any doubt.
 - Most groups of thematic classes (approaches, objectives, activities, policies) have no or few
   disjoint pairs: declaring nothing for a group is a normal outcome.
 

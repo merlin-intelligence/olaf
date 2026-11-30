@@ -6,7 +6,20 @@ build-backend = "hatchling.build"
 name = "olaf"
 version = "0.1.0"
 description = "Ontology Learning Agentic Framework — MCP server for OWL/RDFS ontology construction"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Merlin Intelligence" }]
 requires-python = ">=3.11"
+keywords = ["ontology", "owl", "rdf", "mcp", "llm", "knowledge-graph", "sparql"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "mcp>=1.28.0,<2.0.0",   # call_tool(validate_input=...)
     "jsonschema>=4.20.0",
@@ -18,8 +31,28 @@ dependencies = [
     "owlready2>=0.46",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6"]
+
+[project.urls]
+Repository = "https://github.com/merlin-intelligence/olaf"
+Issues = "https://github.com/merlin-intelligence/olaf/issues"
+
 [project.scripts]
 olaf = "olaf.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/olaf"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501", "E741", "B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

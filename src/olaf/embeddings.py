@@ -1,12 +1,20 @@
 from __future__ import annotations
+
 import sys
+import uuid
 from typing import Any
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
-    Distance, FieldCondition, Filter, MatchValue, PayloadSchemaType, PointIdsList, PointStruct, VectorParams,
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PayloadSchemaType,
+    PointIdsList,
+    PointStruct,
+    VectorParams,
 )
-import uuid
 
 # Shared across all EmbeddingService instances in the same process.
 # fastembed model loading (~500 MB download + model init) happens once.

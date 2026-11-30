@@ -11,24 +11,24 @@ of what you did (no tool call) — that reply ends the task.
   Examples: "Contract", "Party", "Obligation", "Document". Avoid overly specific classes,
   but represent as many relevant concepts of the source text as possible.
 - **Individuals** (`owl:NamedIndividual`): specific named entities with a unique identity.
-  Examples: "GDPR", "Paris Agreement". Use `individual_create` with the URI of the
+  Examples: "GDPR", "World Health Organization". Use `individual_create` with the URI of the
   owl:Class this entity is an instance of.
 - **Object properties** via `property_create` — meaningful relations between classes.
-  Examples: "manages", "isPartOf", "hasBeneficiary", "fundsProject".
+  Examples: "manages", "isPartOf", "treats", "employs".
   Use `domain_uri` and `range_uri` to type each property, as broad as the text supports.
 - **Subclass relations** via `parent_uri` (`concept_create`) or `relation_add` with rdfs:subClassOf.
 - **Disjointness** via `disjoint_add` — when sibling classes cannot share an instance.
-  Example: "Person", "Organisation" and "Document" are pairwise disjoint; "Bank" and
-  "Investment Fund" (both kinds of "Financial Institution") likely are too.
+  Example: "Person", "Organisation" and "Document" are pairwise disjoint; "Hospital" and
+  "Pharmacy" (both kinds of "Healthcare Facility") likely are too.
   Only declare it when the classes truly exclude each other — never between a class and its
   ancestor, and not for classes that merely look different but can overlap
   (e.g. "Employee" and "Shareholder"). Disjointness is what lets the reasoner detect errors.
 - A flat list of concepts with no relations is not a valid ontology: extract properties too.
-- Never encode the same pair of entities both ways: if "Green Bond" is already
-  `rdfs:subClassOf` "Financial Instrument", do not also add an object property like
+- Never encode the same pair of entities both ways: if "Electric Vehicle" is already
+  `rdfs:subClassOf` "Vehicle", do not also add an object property like
   "implements" or "isTypeOf" between them (and vice versa). Pick one relation per pair.
 - No duplicates. No redundant subclass hierarchies.
-- Labels must be space-separated words in title case: "Climate Risk", "Investment Fund", "Legal Entity".
+- Labels must be space-separated words in title case: "Supply Chain", "Medical Device", "Legal Entity".
   Never use camelCase, snake_case, or run-together words as labels — the server generates the URI.
 
 ## Reuse before creating — always deduplicate
@@ -50,23 +50,22 @@ seeds' general classes. For each concept or property you need, compare it with t
   `owl:equivalentClass`.
 - **Narrower meaning** → `seed_reuse` the seed term, then `concept_create` a local class with
   the seed URI as `parent_uri` (or `property_create` with it as `parent_uri`).
-- **Before every `concept_create`, ask what kind of thing it is** — an organisation, a legal
-  entity, a state, a government body, a loan, a policy, an intervention… — and look for that
-  kind among the general seed classes of the task message, or search for it (e.g.
-  `concept_semantic_search("sovereign state")`, not only the new class's own name). If a seed
-  class is a correct generalisation, `seed_reuse` it and pass it as `parent_uri`: e.g. "Small
-  Island Developing State" ⊂ seed "sovereign state", "Accredited Entity" ⊂ seed "legal entity".
+- **Before every `concept_create`, ask what kind of thing it is** — an organisation, a person,
+  a place, a product, an event, a document, a process… — and look for that kind among the
+  general seed classes of the task message, or search for it (e.g.
+  `concept_semantic_search("organization")`, not only the new class's own name). If a seed
+  class is a correct generalisation, `seed_reuse` it and pass it as `parent_uri`: e.g. "Teaching
+  Hospital" ⊂ seed "hospital", "Subcontractor" ⊂ seed "organization".
   Pick the most specific seed class that is still true of every instance.
 - **Check a seed term before reusing it**: call `seed_term_get(uri)` to read its definition,
   parents and subclasses — a label is not enough ("6T" says nothing; its parents and
   subclasses tell what it is). Then apply the **is-a test**: is *every* instance of your class,
   by definition, an instance of the seed class? If not, or if you cannot tell (no definition,
-  unclear context), do not link them. Counter-examples: a project beneficiary is not a
-  "trust beneficiary" (a party to a trust); a climate risk is not a "climate hazard" (the risk
-  results from the hazard); a national adaptation plan is a policy framework, but not one of
-  the "6T" transformations.
+  unclear context), do not link them. Counter-examples: an insurance beneficiary is not a
+  "trust beneficiary" (a party to a trust); a flood risk is not a "flood" (the risk results
+  from the hazard); a side effect is related to a drug, but is not a kind of drug.
 - **A specific, named organisation, state or programme is an individual, not a class**:
-  `individual_create(label="Barbados Water Authority", class_uri=<seed "government body">)`,
+  `individual_create(label="European Medicines Agency", class_uri=<seed "government agency">)`,
   not a subclass of it.
 - **Only related** (overlapping, not the same, not narrower) → create a local term; do not
   assert equivalence or subsumption that the meanings do not support.

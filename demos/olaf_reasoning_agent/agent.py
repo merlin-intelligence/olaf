@@ -44,8 +44,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_common import LoopSettings, ToolLoop, logger, run, select_context, setup_logging  # noqa: E402
-
+from agent_common import LoopSettings, ToolLoop, logger, olaf_headers, run, select_context, setup_logging  # noqa: E402
 from prompts import DEDUP_PROMPT, ENRICH_PROMPT, FIX_PROMPT, REVIEW_PROMPT, SYSTEM_PROMPT  # noqa: E402
 
 # Tools the LLM may use to fix problems: the writes, plus targeted reads for what the task
@@ -243,7 +242,10 @@ class ReasoningAgent:
             out.append(Problem("untyped", f"**Untyped individual** `{uri}` — it has no class.", entities=[uri]))
 
         if self.fix_orphans:
+            untyped = set(integrity.get("untyped_individuals", []))
             for o in orphans:
+                if o["uri"] in untyped:  # already reported above: giving it a class connects it
+                    continue
                 out.append(Problem(
                     "orphan",
                     f"**Orphan {o['kind']}** `{o['uri']}` (\"{o['label']}\") — no relation to the rest. Connect it "
@@ -380,8 +382,9 @@ class ReasoningAgent:
         so that a run can be undone — see the README for how to restore it."""
         os.makedirs(self.backup_dir, exist_ok=True)
         path = os.path.join(self.backup_dir, f"{self.ontology_id}-{time.strftime('%Y%m%d-%H%M%S')}.ttl")
+        turtle = await self._call("ontology_export")  # before opening: a failure leaves no empty file
         with open(path, "w", encoding="utf-8") as f:
-            f.write(await self._call("ontology_export"))
+            f.write(turtle)
         logger.info("Backup of the ontology before any change: %s", path)
 
     async def _ensure_backup(self) -> None:
@@ -625,8 +628,9 @@ class ReasoningAgent:
                 logger.warning("The ontology is still inconsistent — nothing can be inferred from it.")
 
         if self.export_path:
+            turtle = await self._call("ontology_export")  # before opening: a failure leaves no empty file
             with open(self.export_path, "w", encoding="utf-8") as f:
-                f.write(await self._call("ontology_export"))
+                f.write(turtle)
             logger.info("Ontology exported to %s", self.export_path)
 
 
@@ -650,7 +654,7 @@ async def main_async(config: dict) -> None:
     logger.info("Connecting to OLAF at %s", olaf_url)
 
     # The reasoner can take a while on a large ontology: don't let the SSE stream time out.
-    async with sse_client(olaf_url, sse_read_timeout=900) as (read, write):
+    async with sse_client(olaf_url, headers=olaf_headers(config["olaf"]), sse_read_timeout=900) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             await select_context(session, config["olaf"])

@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import asyncio
 import contextlib
 import difflib
@@ -94,6 +95,7 @@ async def _fetch_rdf(url: str, allow_private_hosts: bool) -> tuple[bytes, str | 
     """Download an RDF document (at most MAX_SEED_BYTES), following redirects by hand so that
     every hop is checked against private addresses unless allow_private_hosts."""
     import socket
+
     import httpx
 
     async with httpx.AsyncClient(timeout=60) as client:
@@ -101,13 +103,22 @@ async def _fetch_rdf(url: str, allow_private_hosts: bool) -> tuple[bytes, str | 
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError(f"seed URL must be an http or https URL (got {url!r})")
+            request_url, headers, extensions = url, {"Accept": _RDF_ACCEPT}, {}
             if not allow_private_hosts:
                 infos = await asyncio.get_running_loop().getaddrinfo(
                     parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-                _check_public_address(parsed.hostname, [info[4][0] for info in infos])
-            async with client.stream("GET", url, headers={"Accept": _RDF_ACCEPT}) as resp:
+                addresses = [info[4][0] for info in infos]
+                _check_public_address(parsed.hostname, addresses)
+                # Connect to the address just checked rather than letting httpx resolve the
+                # name again (DNS rebinding). Host header and TLS SNI / certificate
+                # verification still use the real host name.
+                ip = addresses[0].split("%")[0]
+                request_url = str(httpx.URL(url).copy_with(host=ip))
+                headers["Host"] = parsed.netloc.rsplit("@", 1)[-1]
+                extensions["sni_hostname"] = parsed.hostname
+            async with client.stream("GET", request_url, headers=headers, extensions=extensions) as resp:
                 if resp.is_redirect:
-                    url = str(resp.url.join(resp.headers["location"]))
+                    url = str(httpx.URL(url).join(resp.headers["location"]))
                     continue
                 resp.raise_for_status()
                 if int(resp.headers.get("content-length") or 0) > MAX_SEED_BYTES:
@@ -177,10 +188,9 @@ def _values(var: str, uris: list[str] | None) -> str:
     return f"VALUES ?{var} {{ {' '.join(f'<{_check_uri(u)}>' for u in uris)} }}"
 
 
-def seed_graph(seed_id: str, strict: bool = True) -> str:
-    """Graph of a seed. New seeds must have a plain id (it also names their Qdrant collection);
-    strict=False accepts any id, for seeds loaded before ids were checked."""
-    if strict and not _SEED_ID.fullmatch(seed_id):
+def seed_graph(seed_id: str) -> str:
+    """Graph of a seed. Seed ids are plain (they also name the seeds' Qdrant collections)."""
+    if not _SEED_ID.fullmatch(seed_id):
         raise ValueError(f"Invalid seed id {seed_id!r}: use letters, digits, '_', '-' or '.' (max 64)")
     return _check_uri(f"{_SEED_PREFIX}{seed_id}")
 
@@ -192,7 +202,7 @@ def _seed_graphs(var: str, seed_ids: list[str] | None) -> str:
         return f'STRSTARTS(STR({var}), "{_SEED_PREFIX}")'
     if not seed_ids:
         return "false"
-    return f"{var} IN ({', '.join(f'<{seed_graph(s, strict=False)}>' for s in seed_ids)})"
+    return f"{var} IN ({', '.join(f'<{seed_graph(s)}>' for s in seed_ids)})"
 
 
 def check_ontology_id(ontology_id: str) -> str:
@@ -270,13 +280,46 @@ def _query_form(sparql: str) -> str | None:
     return m.group(1).upper() if m else None
 
 
+# IRIs, string literals (short and long forms) and comments: removed before looking for
+# keywords, so that e.g. a label containing "service" is not mistaken for a SERVICE clause.
+_SPARQL_OPAQUE = re.compile(
+    r'"""(?:[^"\\]|\\.|"(?!""))*"""|\'\'\'(?:[^\'\\]|\\.|\'(?!\'\'))*\'\'\''
+    r'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|<[^<>"{}|^`\\\s]*>|#[^\n]*'
+)
+_SERVICE_KEYWORD = re.compile(r"\bSERVICE\b", re.IGNORECASE)
+
+
+def _has_service_clause(sparql: str) -> bool:
+    return bool(_SERVICE_KEYWORD.search(_SPARQL_OPAQUE.sub(" ", sparql)))
+
+
 def _fmt_http(binding: dict | None) -> str | None:
     if binding is None:
         return None
     return binding["value"]
 
 
-def _chunk_uri(chunk_id: str) -> str:
+# Anchored, so that they also work as JSON Schema `pattern`s (which match anywhere).
+LANG_TAG_PATTERN = r"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$"
+# Qdrant point ids: an unsigned integer or a UUID (with or without hyphens).
+CHUNK_ID_PATTERN = (
+    r"^(\d{1,20}|[0-9A-Fa-f]{8}-?[0-9A-Fa-f]{4}-?[0-9A-Fa-f]{4}-?[0-9A-Fa-f]{4}-?[0-9A-Fa-f]{12})$"
+)
+_LANG_TAG = re.compile(LANG_TAG_PATTERN)
+_CHUNK_ID = re.compile(CHUNK_ID_PATTERN)
+
+
+def _lang(lang: str) -> str:
+    """A BCP-47 language tag, safe to append to a literal as `"..."@{tag}`."""
+    if not isinstance(lang, str) or not _LANG_TAG.fullmatch(lang):
+        raise ValueError(f"Invalid language tag {lang!r} (expected a BCP-47 tag such as 'en' or 'fr-CA')")
+    return lang
+
+
+def _chunk_uri(chunk_id: str | int) -> str:
+    chunk_id = str(chunk_id)
+    if not _CHUNK_ID.fullmatch(chunk_id):
+        raise ValueError(f"Invalid chunk id {chunk_id!r} (expected a Qdrant point id: an integer or a UUID)")
     return f"{_CHUNK_URI_PREFIX}{chunk_id}"
 
 
@@ -618,7 +661,7 @@ class OntologyStore:
             raise ValueError(f"Ontology '{ontology_id}' not found (existing: {existing}).")
 
     async def require_seed(self, seed_id: str) -> None:
-        if not await self._ex.execute_ask(f"ASK {{ GRAPH <{seed_graph(seed_id, strict=False)}> {{ ?s ?p ?o }} }}"):
+        if not await self._ex.execute_ask(f"ASK {{ GRAPH <{seed_graph(seed_id)}> {{ ?s ?p ?o }} }}"):
             existing = ", ".join(sorted(s["id"] for s in await self.seed_list())) or "none"
             raise ValueError(f"Seed '{seed_id}' not found (existing: {existing}).")
 
@@ -731,7 +774,7 @@ class OntologyStore:
     async def seed_drop(self, seed_id: str) -> dict:
         """Drop a global seed graph. Intended for CLI use only."""
         await self.require_seed(seed_id)
-        await self._ex.execute_update(f"DROP SILENT GRAPH <{seed_graph(seed_id, strict=False)}>")
+        await self._ex.execute_update(f"DROP SILENT GRAPH <{seed_graph(seed_id)}>")
         return {"dropped": seed_id}
 
     # ── Concepts (owl:Class) ───────────────────────────────────────────────
@@ -758,13 +801,13 @@ class OntologyStore:
             await self._require_existing(graph, await self._resolve_base(ontology_id), _check_uri(parent_uri))
         lines = [
             f"<{uri}> a owl:Class",
-            f'<{uri}> rdfs:label "{_esc(label)}"@{lang}',
-            f'<{uri}> skos:definition "{_esc(definition)}"@{lang}',
+            f'<{uri}> rdfs:label "{_esc(label)}"@{_lang(lang)}',
+            f'<{uri}> skos:definition "{_esc(definition)}"@{_lang(lang)}',
         ]
         if parent_uri:
             lines.append(f"<{uri}> rdfs:subClassOf <{parent_uri}>")
         for alias in (aliases or []):
-            lines.append(f'<{uri}> rdfs:altLabel "{_esc(alias)}"@{lang}')
+            lines.append(f'<{uri}> rdfs:altLabel "{_esc(alias)}"@{_lang(lang)}')
         if source_chunk_id is not None:
             lines.append(f"<{uri}> <urn:olaf:extractedFrom> <{_chunk_uri(source_chunk_id)}>")
 
@@ -886,7 +929,7 @@ class OntologyStore:
             if label:
                 await self._ex.execute_update(f"""
                 {_PREFIXES}
-                INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:label "{_esc(label)}"@{lang} }} }}
+                INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:label "{_esc(label)}"@{_lang(lang)} }} }}
                 """)
         if definition is not None:
             await self._ex.execute_update(f"""
@@ -897,17 +940,17 @@ class OntologyStore:
             if definition:
                 await self._ex.execute_update(f"""
                 {_PREFIXES}
-                INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> skos:definition "{_esc(definition)}"@{lang} }} }}
+                INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> skos:definition "{_esc(definition)}"@{_lang(lang)} }} }}
                 """)
         for alias in (aliases_add or []):
             await self._ex.execute_update(f"""
             {_PREFIXES}
-            INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:altLabel "{_esc(alias)}"@{lang} }} }}
+            INSERT DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:altLabel "{_esc(alias)}"@{_lang(lang)} }} }}
             """)
         for alias in (aliases_remove or []):
             await self._ex.execute_update(f"""
             {_PREFIXES}
-            DELETE DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:altLabel "{_esc(alias)}"@{lang} }} }}
+            DELETE DATA {{ GRAPH <{graph}> {{ <{uri}> rdfs:altLabel "{_esc(alias)}"@{_lang(lang)} }} }}
             """)
 
     async def concept_merge(self, ontology_id: str, keep_uri: str, merge_uri: str) -> None:
@@ -1195,12 +1238,12 @@ class OntologyStore:
         lines = [
             f"<{uri}> a owl:NamedIndividual",
             f"<{uri}> a <{class_uri}>",
-            f'<{uri}> rdfs:label "{_esc(label)}"@{lang}',
+            f'<{uri}> rdfs:label "{_esc(label)}"@{_lang(lang)}',
         ]
         if definition:
-            lines.append(f'<{uri}> skos:definition "{_esc(definition)}"@{lang}')
+            lines.append(f'<{uri}> skos:definition "{_esc(definition)}"@{_lang(lang)}')
         for alias in (aliases or []):
-            lines.append(f'<{uri}> rdfs:altLabel "{_esc(alias)}"@{lang}')
+            lines.append(f'<{uri}> rdfs:altLabel "{_esc(alias)}"@{_lang(lang)}')
         if source_chunk_id is not None:
             lines.append(f"<{uri}> <urn:olaf:extractedFrom> <{_chunk_uri(source_chunk_id)}>")
 
@@ -1246,7 +1289,7 @@ class OntologyStore:
             _check_uri(range_uri)
         lines = [
             f"<{uri}> a {owl_type}",
-            f'<{uri}> rdfs:label "{_esc(label)}"@{lang}',
+            f'<{uri}> rdfs:label "{_esc(label)}"@{_lang(lang)}',
         ]
         if domain_uri:
             lines.append(f"<{uri}> rdfs:domain <{domain_uri}>")
@@ -1628,7 +1671,7 @@ class OntologyStore:
         value: str,
         cardinality: int | None = None,
         is_literal_value: bool = False,
-    ) -> str:
+    ) -> None:
         if restriction_type not in _RESTRICTION_PROP:
             raise ValueError(f"Unknown restriction_type '{restriction_type}'. Valid: {list(_RESTRICTION_PROP)}")
         _check_uri(class_uri)
@@ -1697,7 +1740,6 @@ class OntologyStore:
             }}
             WHERE {{}}
             """)
-        return bnode
 
     # ── Disjointness ──────────────────────────────────────────────────────
 
@@ -1779,8 +1821,10 @@ class OntologyStore:
             await self._ex.execute_update(f"DROP SILENT GRAPH <{view}>")
 
     async def orphans(self, ontology_id: str, limit: int = 100) -> list[dict]:
-        """Classes/individuals with no relation to the rest of the graph beyond their own
-        rdf:type/label/altLabel/definition/extractedFrom bookkeeping triples."""
+        """Classes/individuals with no relation to the rest of the graph: nothing points to
+        them, and they have no triple of their own beyond their declaration (rdf:type
+        owl:Class / owl:NamedIndividual), labels, definition and provenance. An individual's
+        rdf:type to a class is a relation, as a class's rdfs:subClassOf is: it is not an orphan."""
         async with self._asserted_view(ontology_id) as graph:
             return await self._orphans_in(graph, limit)
 
@@ -1795,7 +1839,8 @@ class OntologyStore:
                 OPTIONAL {{ ?e rdfs:label ?lbl }}
                 FILTER NOT EXISTS {{
                     ?e ?p ?o .
-                    FILTER(?p NOT IN (rdf:type, rdfs:label, rdfs:altLabel, skos:definition, <urn:olaf:extractedFrom>))
+                    FILTER(?p NOT IN (rdfs:label, rdfs:altLabel, skos:definition, <urn:olaf:extractedFrom>))
+                    FILTER(?p != rdf:type || ?o NOT IN (owl:Class, owl:NamedIndividual, owl:Thing, rdfs:Class))
                 }}
                 FILTER NOT EXISTS {{ ?s ?p2 ?e }}
             }}
@@ -1926,7 +1971,7 @@ class OntologyStore:
                 {{ ?s <{term}> ?o BIND(<{term}> AS ?p) }}
                 UNION {{ ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{term}>
                          BIND(<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> AS ?p) BIND(<{term}> AS ?o) }}
-                FILTER(!STRSTARTS(STR(?s), "urn:olaf:stmt:"))
+                FILTER(isBlank(?s) || !STRSTARTS(STR(?s), "urn:olaf:stmt:"))
             }} }} LIMIT {limit}
             """, ["s", "p", "o"])
             found += [{"subject": u["s"] or "", "property": u["p"] or "", "object": u["o"] or "",
@@ -2002,7 +2047,7 @@ class OntologyStore:
                 await self._add_source_chunk(graph, uri, source_chunk_id)
             return {**result, "created": False}
 
-        sg = seed_graph(seed_id, strict=False)
+        sg = seed_graph(seed_id)
         if entry["kind"] == "class":
             owl_type = "owl:Class"
         elif entry["kind"] == "individual":
@@ -2013,8 +2058,8 @@ class OntologyStore:
         else:
             owl_type = "owl:ObjectProperty"
         # Source ontology: the term's own rdfs:isDefinedBy, else the seed's ontology whose IRI the
-        # term's IRI starts with (a seed graph may merge several, e.g. FIBO and OMG Commons
-        # modules), else the term's namespace.
+        # term's IRI starts with (a seed graph may merge several modules, each declaring its own
+        # owl:Ontology), else the term's namespace.
         rows = await self._ex.execute_select(f"""
         {_PREFIXES}
         SELECT ?o ?own WHERE {{ {{ GRAPH <{sg}> {{ <{uri}> rdfs:isDefinedBy ?o }} BIND(true AS ?own) }}
@@ -2039,7 +2084,7 @@ class OntologyStore:
                 texts.setdefault(v["v"] or "", v["lang"] or "")
             if target == "rdfs:label" and not texts:
                 texts[entry["label"]] = ""
-            literals += [f'<{uri}> {target} "{_esc(text)}"' + (f"@{lang}" if lang else "")
+            literals += [f'<{uri}> {target} "{_esc(text)}"' + (f"@{_lang(lang)}" if lang else "")
                          for text, lang in texts.items() if text]
 
         # The seed's statements about the term to copy, as (seed pattern, ontology template).
@@ -2083,14 +2128,14 @@ class OntologyStore:
                 f"{uri} is not declared (as a class, individual or property) in any seed. Find seed "
                 "terms with concept_search/property_search and include_seeds=true."
             )
-        return seed_id, (await self._index_entries(seed_graph(seed_id, strict=False), [uri]))[0]
+        return seed_id, (await self._index_entries(seed_graph(seed_id), [uri]))[0]
 
     async def seed_term(self, uri: str, seed_ids: list[str] | None = None, limit: int = 20) -> dict:
         """A seed term as its seed defines it — label, definition, parents, subclasses (or
         subproperties), an individual's classes, a property's domain and range — to judge
         whether it fits before seed_reuse."""
         seed_id, entry = await self._seed_entry(uri, seed_ids)
-        sg = seed_graph(seed_id, strict=False)
+        sg = seed_graph(seed_id)
         down = "rdfs:subPropertyOf" if entry["kind"] == "property" else "rdfs:subClassOf"
         up = "a" if entry["kind"] == "individual" else down
 
@@ -2117,7 +2162,7 @@ class OntologyStore:
 
     async def seed_entities(self, seed_id: str) -> list[dict]:
         """The seed's entities as indexed for semantic search (see _index_entries)."""
-        return await self._index_entries(seed_graph(seed_id, strict=False))
+        return await self._index_entries(seed_graph(seed_id))
 
     async def ontology_entities(self, ontology_id: str, uris: list[str] | None = None) -> list[dict]:
         """The ontology's entities — or only those of `uris` — as indexed for semantic search."""
@@ -2215,13 +2260,18 @@ class OntologyStore:
     async def sparql_query(self, query: str, limit: int = 100, max_chars: int = 50_000) -> dict:
         """Run a caller-written SELECT / ASK / CONSTRUCT / DESCRIBE query over the whole
         store (no implicit graph: use GRAPH <urn:olaf:{id}> to target an ontology).
-        Updates are rejected here and, independently, by Oxigraph's /query endpoint.
+        Updates are rejected here and, independently, by Oxigraph's /query endpoint;
+        SERVICE clauses are rejected too.
         SELECT rows beyond `limit` and graph results beyond `max_chars` are truncated."""
         form = _query_form(query)
         if form not in _READ_QUERY_FORMS:
             raise ValueError(
                 f"Only read-only queries are allowed ({', '.join(sorted(_READ_QUERY_FORMS))}); got {form or 'unknown'}."
             )
+
+        if _has_service_clause(query):
+            # Federated queries would make the triplestore fetch arbitrary URLs.
+            raise ValueError("SERVICE clauses (federated queries) are not allowed.")
 
         if form in ("CONSTRUCT", "DESCRIBE"):
             text = (await self._ex.execute_raw_query(query, "text/turtle")).text
@@ -2274,7 +2324,8 @@ class OntologyStore:
             GRAPH ?g {{ ?s ?p ?o }}
             FILTER({graph_filter})
             FILTER(?p NOT IN (<urn:olaf:extractedFrom>, owl:imports))
-            FILTER(!STRSTARTS(STR(?s), "urn:olaf:stmt:"))
+            # isBlank first: STR() of a blank node is an error, which would drop restrictions.
+            FILTER(isBlank(?s) || !STRSTARTS(STR(?s), "urn:olaf:stmt:"))
             FILTER NOT EXISTS {{ GRAPH ?g {{ {_INFERRED_ONLY} }} }}
         }}
         """, "application/n-triples")

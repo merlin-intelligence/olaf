@@ -11,32 +11,31 @@ For each pair (other entity O, reference candidate R), the relation is one of:
 - `broader` — every R is an O, but not the reverse. R will be linked under O.
 - `none` — none of the above. Nothing is changed. This is the right answer, and the most common
   one, for: siblings; a part and its whole; a thing and its role; an activity and its outcome or
-  its target; a beneficiary and its funder; a plan, a process or a document and the programme
+  its target; a client and its supplier; a plan, a process or a document and the organisation
   that produces it; any pair that is merely "related to", "targeted by", "supported by", "within
   the scope of" or "an aspect of" the other.
 
 **The test.** Before answering `narrower` (or `broader`), ask in plain words: "Is *every* O an R?"
-— e.g. "Is every Direct Access Entity an Accredited Entity?" (yes → narrower), "Is every Least
-Developed Country a Green Climate Fund?" (no: the fund supports these countries → none), "Is
-every Livelihood Intervention a Livelihood?" (no: it is an action that improves livelihoods →
-none). Write that question and its answer at the start of `reason`. If the honest answer is not
+— e.g. "Is every Teaching Hospital a Hospital?" (yes → narrower), "Is every Patient a
+Hospital?" (no: the hospital treats patients → none), "Is every Water Treatment a Water?" (no:
+it is a process applied to water → none). Write that question and its answer at the start of `reason`. If the honest answer is not
 a clear yes, the relation is `none`.
 
 **Equivalent or narrower?** When O is a specific case of R — its label is R's plus a qualifier
-("Readiness Programme" vs "Programme", "Infrastructure Project" vs "Project"), or its definition
+("Training Programme" vs "Programme", "Infrastructure Project" vs "Project"), or its definition
 restricts R's to a purpose, a sector or a group — it is `narrower`, never `equivalent`: merging
 would erase the specific concept.
 
 **Properties.** A property is a relation between its domain and its range (given as
 "domain → range"). `equivalent` and `narrower` only make sense when the domains and ranges
 match: every subject of O must be a valid subject of R, every object of O a valid object of R
-(a subproperty inherits the domain and range of its parent). "advances" (Programme → Plan) is
-not a kind of "funds" (Fund → Programme), even if both are about supporting something.
+(a subproperty inherits the domain and range of its parent). "prescribes" (Physician → Drug) is
+not a kind of "manufactures" (Company → Drug), even if both relate something to a drug.
 
 Be strict: a wrong `equivalent` merges two different concepts for good, and the reasoner
 propagates a wrong subclass link to every inference. **Two entities with the same name are not
 necessarily the same thing** — ontologies built from different texts often use one word for
-different notions (e.g. "Fund" as a financial instrument vs. as an organisation): compare the
+different notions (e.g. "Bank" as a financial institution vs. as a river bank): compare the
 definitions, parents and source text, not the labels. Individuals can only be `equivalent` or
 `none`.
 

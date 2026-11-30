@@ -1,9 +1,11 @@
 from __future__ import annotations
+
 import asyncio
 import importlib.util
 import os
 import re
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -145,12 +147,22 @@ class Reasoner:
     entailments of the ontology, each with its justification (the minimal set of axioms
     causing a problem, or from which an entailment follows)."""
 
-    def __init__(self, java: str = "java", memory_mb: int = 2048, timeout_seconds: int = 120):
+    # One Reasoner is created per session: the JVM limit is shared by all of them.
+    _slots: asyncio.Semaphore | None = None
+
+    def __init__(self, java: str = "java", memory_mb: int = 2048, timeout_seconds: int = 120,
+                 max_concurrent: int = 2):
         self._java = java
         self._memory_mb = memory_mb
         self._timeout = timeout_seconds
+        if Reasoner._slots is None:
+            Reasoner._slots = asyncio.Semaphore(max(1, max_concurrent))
 
     async def _pellet(self, *args: str) -> str:
+        async with Reasoner._slots:
+            return await self._run_pellet(*args)
+
+    async def _run_pellet(self, *args: str) -> str:
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._java, f"-Xmx{self._memory_mb}m", "-cp", _pellet_classpath(), "pellet.Pellet", *args,
@@ -160,13 +172,13 @@ class Reasoner:
         except FileNotFoundError:
             raise RuntimeError(
                 f"Java not found ({self._java!r}): install a Java 11+ runtime or set [reasoner] java in config.toml."
-            )
+            ) from None
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self._timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            raise RuntimeError(f"Reasoner timed out after {self._timeout}s (pellet {args[0]}).")
+            raise RuntimeError(f"Reasoner timed out after {self._timeout}s (pellet {args[0]}).") from None
         out = stdout.decode(errors="replace")
         if proc.returncode != 0:
             detail = (stderr.decode(errors="replace").strip() or out.strip())[-2000:]
@@ -236,8 +248,11 @@ class Reasoner:
         self, ntriples: bytes, triples: list[tuple[str, str, str]], max_explanations: int = 1
     ) -> list[dict]:
         """Why each entailment holds: [{explanations, entities}] in the order of `triples`.
-        Pellet explains subclass and instance entailments only; others get no explanation."""
+        Pellet explains subclass and instance entailments only; others get no explanation.
+        The whole call gets the time budget of one reasoner run: once it is spent, the
+        remaining entailments are left unexplained and marked `skipped`."""
         index = _local_index(ntriples)
+        deadline = time.monotonic() + self._timeout
         out = []
         with tempfile.TemporaryDirectory(prefix="olaf-reasoner-") as tmp:
             path = str(Path(tmp) / "ontology.nt")
@@ -246,6 +261,9 @@ class Reasoner:
                 option = {_SUBCLASS_OF: "--subclass", _RDF_TYPE: "--instance"}.get(p)
                 if not option:
                     out.append({"explanations": [], "entities": {}})
+                    continue
+                if time.monotonic() > deadline:
+                    out.append({"explanations": [], "entities": {}, "skipped": "reasoner time budget spent"})
                     continue
                 blocks = _parse_explanations(
                     await self._pellet("explain", option, f"{s},{o}", "--max", str(max_explanations), path)

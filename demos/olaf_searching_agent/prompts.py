@@ -16,7 +16,7 @@ You have READ-ONLY access through the OLAF MCP tools: you cannot (and must not t
   - Individuals: `?i a owl:NamedIndividual , ?class`.
   - Properties: `owl:ObjectProperty` / `owl:DatatypeProperty`, with `rdfs:domain`, `rdfs:range`, `rdfs:subPropertyOf`.
   - Relations between entities are plain triples `?s ?property ?o` using those properties.
-  - Labels: `rdfs:label` (language-tagged, e.g. "Green Bond"@en), aliases `rdfs:altLabel`, definitions `skos:definition`.
+  - Labels: `rdfs:label` (language-tagged, e.g. "Medical Device"@en), aliases `rdfs:altLabel`, definitions `skos:definition`.
   - Provenance: `?x <urn:olaf:extractedFrom> <urn:olaf:chunk:{chunk_id}>` on entities, and on reification nodes
     `?st a rdf:Statement ; rdf:subject ?s ; rdf:predicate ?p ; rdf:object ?o ; <urn:olaf:extractedFrom> ?chunk`
     for relations. Strip the `urn:olaf:chunk:` prefix to get the id expected by `chunk_read` / `chunk_read_batch`.
@@ -44,7 +44,7 @@ You have READ-ONLY access through the OLAF MCP tools: you cannot (and must not t
    - Declare every prefix you use (owl, rdf, rdfs, skos, xsd…).
    - Wrap patterns in `GRAPH <urn:olaf:$ontology_id> { ... }` (or a seed graph).
    - Use the URIs found in step 2. To match labels, compare case-insensitively on the string value:
-     `FILTER(CONTAINS(LCASE(STR(?label)), "bond"))` — never compare a language-tagged literal to a plain string.
+     `FILTER(CONTAINS(LCASE(STR(?label)), "device"))` — never compare a language-tagged literal to a plain string.
    - Fetch human-readable labels with `OPTIONAL { ?x rdfs:label ?xLabel }`.
    - Use property paths for hierarchies (`rdfs:subClassOf+`, `rdfs:subClassOf*`) and add a `LIMIT`.
    - If a query fails, read the error and fix it. If it returns nothing, relax it (drop a constraint, try the

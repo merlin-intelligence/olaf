@@ -1,22 +1,15 @@
 # olaf_reasoning_agent — example configuration
-# Copy to config.toml and fill in your values.
+# Copy to config.toml and adjust. Commented-out keys show their default value.
 
 [olaf]
-# URL of the running OLAF MCP server (SSE endpoint)
-url = "http://localhost:8000/sse"
+url = "http://localhost:8000/sse"   # OLAF MCP server (SSE endpoint)
+# auth_token_env = "OLAF_AUTH_TOKEN"   # if the server sets OLAF_AUTH_TOKEN: NAME of the env var holding it
 
-# Ontology to repair — it must already exist (built by olaf_building_agent, for instance)
-ontology_id = "demo"
+ontology_id = "demo"     # ontology to repair — it must exist
+collection  = "chunks"   # Qdrant collection it was built from: source text given as evidence
+# seed_ids = ["schema-org", "my-domain"]   # seeds to use, by id (omit: every loaded seed; []: none)
 
-# Qdrant collection holding the chunks the ontology was built from: their text is given to the
-# LLM as evidence for each fix (default: the server's [qdrant].collection)
-collection = "chunks"
-
-# Seeds the ontology was built with, by id — what include_seeds (below) reasons over, and what the
-# LLM sees. Omit to use every seed loaded in the store; [] to use none.
-# seed_ids = ["fibo-be", "sustaingraph"]
-
-# Optional — payload field names, if this collection differs from the server's [qdrant.field_mapping]
+# Payload field names, if this collection differs from the server's [qdrant.field_mapping]:
 # [olaf.field_mapping]
 # text        = "text"
 # doc_id      = "doc_id"
@@ -25,88 +18,48 @@ collection = "chunks"
 
 [litellm]
 # Any model supported by LiteLLM — change the string to switch providers:
-#   Anthropic : "claude-sonnet-4-6"  → set ANTHROPIC_API_KEY
-#   OpenAI    : "gpt-4o"             → set OPENAI_API_KEY
-#   Ollama    : "ollama/llama3"       → no key needed, set OLLAMA_API_BASE if non-default
-#   Scaleway  : "openai/<model>"      → OpenAI-compatible: set api_base + api_key_env below
-model       = "claude-sonnet-4-6"
-max_tokens  = 4096
-temperature = 0
+#   "anthropic/claude-sonnet-4-6"  → set ANTHROPIC_API_KEY
+#   "openai/gpt-5"                 → set OPENAI_API_KEY
+#   "azure/<deployment-name>"      → set AZURE_API_KEY, AZURE_API_BASE
+#   "ollama/qwen3"                 → no key; set OLLAMA_API_BASE if non-default
+#   "openai/<model>" + api_base    → any OpenAI-compatible endpoint (Scaleway, vLLM…)
+model = "anthropic/claude-sonnet-4-6"
 
-# Seconds per LLM call before giving up. Raise this for reasoning models (e.g. ones that
-# "think" before answering) which can take a while to produce a large max_tokens response.
-timeout = 120
-
-# Retries when the provider answers 429 (rate limit / tokens-per-minute quota),
-# waiting 15s, 30s, then 60s between attempts.
-rate_limit_retries = 6
-
-# Retries when a call times out, cannot connect, or gets a 5xx error (10s pause each).
-transient_retries = 2
-
-# Optional — custom endpoint for OpenAI-compatible providers (Scaleway, vLLM…).
-# api_key_env is the NAME of the env var holding the key (the key itself stays out of the file).
-# api_base    = "https://api.scaleway.ai/v1"
-# api_key_env = "SCW_SECRET_KEY"
+# ── Advanced (defaults shown) ──
+# max_tokens         = 4096
+# temperature        = 0
+# timeout            = 120    # seconds per LLM call — raise it for slow reasoning models
+# rate_limit_retries = 6      # retries on HTTP 429, waiting 15s, 30s, then 60s
+# transient_retries  = 2      # retries on timeouts, connection errors and 5xx (10s pause each)
+# api_base           = "https://api.scaleway.ai/v1"   # OpenAI-compatible endpoint
+# api_key_env        = "SCW_SECRET_KEY"               # NAME of the env var holding its key
 
 
 [agent]
-# ── Deduplication (first) ──
-# Pairs of classes whose concept embeddings are this similar are reviewed by the LLM: merge or
-# keep. Needs embeddings on the server ([embedding] enabled = true); skipped otherwise.
-dedup                = true
-dedup_threshold      = 0.9   # min semantic similarity for a pair of classes to be reviewed
-dedup_pairs_per_task = 20    # candidate pairs reviewed per LLM conversation
+# Pipeline: dedup → check & repair → enrich → check & repair → infer. Optional steps:
+dedup               = true   # review near-duplicate classes first (needs server embeddings)
+fix_orphans         = true   # repair also tries to connect orphan classes/individuals
+enrich_disjointness = true   # declare disjoint sibling classes, so the reasoner can detect errors
+infer               = true   # write the reasoner's inferences into the ontology (marked as inferred)
+review_inferences   = true   # have the LLM read them first: an absurd one reveals a wrong axiom
+backup_dir          = "backups"   # Turtle backup before the first change (empty: none)
+# export_path       = "ontology_repaired.ttl"   # Turtle export at the end (omit: none)
 
-# Check → fix → check again, for up to this many rounds. The run also stops as soon as nothing
-# is left, or when a round changed nothing. Several rounds are often needed: the reasoner only
-# lists unsatisfiable classes once the ontology is consistent.
-max_rounds = 3
-
-# Problems handed to each LLM conversation, with their context (axioms, entities, source text)
-problems_per_task = 5
-
-# Also connect orphan classes/individuals (no relation to the rest of the ontology)
-fix_orphans = true
-
-# Reason over the seed ontologies too (slower; finds conflicts between the ontology and its seeds).
-# Which seeds: [olaf] seed_ids.
-include_seeds = false
-
-# Max LLM ↔ tool rounds per task — the context is given upfront, searches are for what it misses
-max_iterations = 12
-
-# ── Enrichment: disjointness (once the ontology is consistent) ──
-# Groups of sibling classes with pairs not declared disjoint are handed to the LLM, which declares
-# those that exclude each other — what lets the reasoner detect contradictions. The check runs
-# again afterwards. Groups it leaves alone are proposed again on the next run.
-enrich_disjointness     = true
-sibling_groups_per_task = 4    # groups of siblings per LLM conversation
-max_siblings_per_group  = 15   # larger sibling sets (e.g. the root classes) are split
-
-# ── Inference (once the ontology is consistent) ──
-# Review what the reasoner infers, then write it into the ontology, marked as inferred
-# (<urn:olaf:inferredBy>; ontology_check ignores these triples).
-infer = true
-# Have the LLM read the inferences not materialized yet: an absurd one reveals a wrong axiom,
-# which it fixes. false = materialize without review.
-review_inferences = true
-inferences_per_task      = 10   # inferences per LLM conversation (kept together when they share an object)
-max_explained_inferences = 20   # inferences explained by the reasoner (one JVM run each); those
-                                # following from the class hierarchy alone are explained for free
-
-# ── Context given with each task ──
-max_source_chunks     = 8      # source chunks per task (those of the axioms at stake first)
-max_chunk_chars       = 2500   # each chunk's text is cut beyond this
-max_entities_per_task = 25     # entities described (label, definition, types, ancestors, domain/range)
-
-# ── Context pruning (within a task) ──
-max_tool_result_chars = 20000  # a single tool result is truncated beyond this
-keep_recent_turns     = 6      # the last N LLM turns keep their full tool results
-pruned_result_chars   = 500    # older tool results are cut to this preview
-
-# ── Output ──
-# A Turtle backup of the ontology is written here before the first change (empty = no backup)
-backup_dir = "backups"
-# export_path = "ontology_repaired.ttl"   # Turtle export written at the end (optional)
-log_level = "INFO"                        # DEBUG | INFO | WARNING
+# ── Advanced (defaults shown) ──
+# max_rounds               = 3      # check → fix → check rounds (stops early when nothing is left)
+# problems_per_task        = 5      # problems per LLM conversation
+# include_seeds            = false  # reason over the seeds too (slower)
+# dedup_threshold          = 0.9    # min similarity for a pair of classes to be reviewed
+# dedup_pairs_per_task     = 20
+# sibling_groups_per_task  = 4
+# max_siblings_per_group   = 15     # larger sibling sets (e.g. root classes) are split
+# inferences_per_task      = 10
+# max_explained_inferences = 20     # explained by the reasoner (one JVM run each)
+# max_source_chunks        = 8      # source chunks per task
+# max_chunk_chars          = 2500   # each chunk's text is cut beyond this
+# max_entities_per_task    = 25     # entities described per task
+# max_iterations           = 12     # LLM ↔ tool rounds per task
+# max_tool_result_chars    = 20000
+# keep_recent_turns        = 6
+# pruned_result_chars      = 500
+# log_level                = "INFO" # DEBUG | INFO | WARNING

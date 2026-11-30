@@ -25,15 +25,18 @@ config.toml
 config.local.toml
 .env
 .env.*
+!.env.example
 venv/
 .venv/
 
 # Logs
 *.log
 
-# Local test artifacts
-demos/olaf_building_agent/climate_fund/
-demos/olaf_reasoning_agent/backups/
+# Local data and run artifacts
+seeds/
+demos/**/backups/
+demos/**/*.ttl
+demos/**/*.tsv
 
 # OS/editor
 .DS_Store
