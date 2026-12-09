@@ -34,7 +34,7 @@ model = "anthropic/claude-sonnet-4-6"
 # temperature        = 0
 # timeout            = 120    # seconds per LLM call — raise it for slow reasoning models
 # rate_limit_retries = 6      # retries on HTTP 429, waiting 15s, 30s, then 60s
-# transient_retries  = 2      # retries on timeouts, connection errors and 5xx (10s pause each)
+# transient_retries  = 2      # retries on timeouts, connection errors, 5xx and malformed tool calls (10s pause each)
 # api_base           = "https://api.scaleway.ai/v1"   # OpenAI-compatible endpoint
 # api_key_env        = "SCW_SECRET_KEY"               # NAME of the env var holding its key
 
@@ -43,6 +43,8 @@ model = "anthropic/claude-sonnet-4-6"
 min_confidence = 0.7                     # correspondences at least this sure are applied, others only listed
 alignment_path = "alignment.sssom.tsv"   # every correspondence found, applied or not (empty: none)
 # export_path  = "merged.ttl"            # Turtle export at the end (omit: none)
+# context = """…"""                      # what the LLM should know about the two ontologies (domain,
+                                         # how they were built), added to its instructions (omit: none)
 
 # ── Advanced (defaults shown) ──
 # search_top_k          = 10     # semantic search results per entity

@@ -56,6 +56,8 @@ _META_TYPES = (
 KINDS = ("class", "property", "individual")
 RELATIONS = {"equivalent", "narrower", "broader"}
 # Alignment predicate, the reference entity as subject: "R narrowMatch O" = O is narrower than R.
+# Most semantic search results asked for at once when looking for an entity's candidates.
+_MAX_TOP_K = 640
 SKOS_MATCH = {"equivalent": "skos:exactMatch", "narrower": "skos:narrowMatch", "broader": "skos:broadMatch"}
 
 
@@ -105,6 +107,9 @@ class MergingAgent:
         self.check = agent_cfg.get("check", True)
         self.alignment_path: str | None = agent_cfg.get("alignment_path", "alignment.sssom.tsv")
         self.export_path: str | None = agent_cfg.get("export_path")
+        # What the LLM should know about the two ontologies (their domain, how they were built…).
+        context = (agent_cfg.get("context") or "").strip()
+        self.system_prompt = SYSTEM_PROMPT + (f"\n## About these two ontologies\n{context}\n" if context else "")
 
         self.reference: dict[str, dict] = {}   # uri in the merged ontology → entity, from import
         self.other: dict[str, dict] = {}
@@ -161,6 +166,19 @@ class MergingAgent:
 
     # ── 2. Matching ───────────────────────────────────────────────────────
 
+    async def _reference_hits(self, tool: str, query: str) -> list[dict]:
+        """The `search_top_k` semantic search hits closest to `query` among the reference's entities.
+        Both ontologies share the merged ontology's index, and the other one's own entities are often
+        the closest to its entity (its siblings, its parents): the search is widened until it returns
+        enough of the reference's, or all there is (at most _MAX_TOP_K results)."""
+        top_k = self.search_top_k
+        while True:
+            hits = json.loads(await self._call(tool, {"query": query, "top_k": top_k}))
+            ref = [h for h in hits if h["uri"] in self.reference]
+            if len(ref) >= self.search_top_k or len(hits) < top_k or top_k >= _MAX_TOP_K:
+                return ref[: self.search_top_k]
+            top_k = min(top_k * 4, _MAX_TOP_K)
+
     async def candidates(self, kind: str) -> dict[str, list[dict]]:
         """Reference entities of the same kind each other entity may correspond to, best first:
         those of the same name, then the semantically closest above min_score."""
@@ -169,8 +187,13 @@ class MergingAgent:
         for uri, e in self.other.items():
             if e["kind"] != kind:
                 continue
-            query = e["label"] + (f": {e['definition']}" if e.get("definition") else "")
-            hits = json.loads(await self._call(tool, {"query": query, "top_k": self.search_top_k}))
+            # Same form as the text the server indexes (embeddings.entity_text): a property's
+            # domain and range make the query comparable with the indexed properties.
+            query = e["label"]
+            if kind == "property" and (e.get("domain_label") or e.get("range_label")):
+                query += f" ({e.get('domain_label') or '?'} → {e.get('range_label') or '?'})"
+            query += f". {e['definition']}" if e.get("definition") else ""
+            hits = await self._reference_hits(tool, query)
             scores = {h["uri"]: h["score"] for h in hits}
             ranked = []
             if (same := self.same_name.get(uri)) and self.reference[same]["kind"] == kind:
@@ -281,7 +304,7 @@ class MergingAgent:
 
     async def _ask(self, task: str, label: str) -> list[dict]:
         """The LLM's decisions for one task; asked once more if its answer is not valid JSON."""
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": task}]
+        messages = [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": task}]
         for attempt in (1, 2):
             response = await asyncio.to_thread(
                 completion, self.llm_cfg,

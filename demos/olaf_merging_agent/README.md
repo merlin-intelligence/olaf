@@ -15,8 +15,8 @@ LiteLLM   ──API──▶  Claude / OpenAI / Ollama
 The code drives the work. The LLM only judges the candidate pairs:
 
 1. **Import** — the target ontology (`[olaf] ontology_id`) is created, then the reference ontology and the other one are copied into it with `ontology_import`, provenance included, their entities moved to the target's namespace. Ontologies built with the same `base_uri` use the same URI for the same name, e.g. `#Account`. A naive copy would merge them silently, yet two corpora often use one word for different notions. So an entity of the other ontology whose name the reference already uses is renamed with a `_{source_id}` suffix (`#Account_onto_b`), and the pair is handed to the LLM like any other. Seed terms that both reuse are the same entity already.
-2. **Match** — for each class, then each property, then each individual of the other ontology, the agent looks for candidates among the reference entities of the same kind: the one with the same name, if any, then the semantically closest above `min_score`, up to `candidates_per_entity`. An entity with no candidate is kept as it is.
-3. **Decide** — the LLM gets `entities_per_task` entities at a time, with their candidates. For each entity it sees the label, definition, parents, domain and range for a property, and the text of the source chunks. For each pair, it answers in JSON with a relation and a confidence:
+2. **Match** — for each class, then each property, then each individual of the other ontology, the agent looks for candidates among the reference entities of the same kind: the one with the same name, if any, then the semantically closest above `min_score`, up to `candidates_per_entity`. The search query has the form of the indexed text (label, then domain and range for a property, then definition). Both ontologies share the target's index, where the other ontology's own entities are often the closest: the search is widened until it returns `search_top_k` entities of the reference, or all there are. An entity with no candidate is kept as it is.
+3. **Decide** — the LLM gets `entities_per_task` entities at a time, with their candidates, and the optional `context` of the config in its instructions. For each entity it sees the label, definition, parents, domain and range for a property, and the text of the source chunks. For each pair, it answers in JSON with a relation and a confidence:
    - `equivalent`: same extension;
    - `narrower`: the other entity is a kind of the reference one;
    - `broader`: the reverse;
@@ -74,7 +74,7 @@ alignment_path = "alignment.sssom.tsv"   # every correspondence found, applied o
 # export_path  = "merged.ttl"            # Turtle export at the end (omit: none)
 ```
 
-`config.example.toml` also lists, commented out with their defaults, the advanced keys: `search_top_k` (10), `min_score` (0.7), `candidates_per_entity` (4), `entities_per_task` (8), `with_sources` (true), `max_chunk_chars` (1200), `check` (true) and `log_level`. For other LLM providers and retries, see [`demos/README.md`](../README.md#llm-provider-litellm).
+`config.example.toml` also lists, commented out with their defaults, the advanced keys: `search_top_k` (10), `min_score` (0.7), `candidates_per_entity` (4), `entities_per_task` (8), `with_sources` (true), `max_chunk_chars` (1200), `check` (true) and `log_level`. An optional `context` tells the LLM what it should know about the two ontologies (their domain, how they were built), and is added to its instructions. For other LLM providers and retries, see [`demos/README.md`](../README.md#llm-provider-litellm).
 
 **Which one is the reference?** On equivalence, the reference's URI, label and definition are kept. Choose the ontology that is better curated, or the one other systems already point to.
 

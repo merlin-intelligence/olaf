@@ -32,7 +32,7 @@ model = "anthropic/claude-sonnet-4-6"
 # temperature        = 0
 # timeout            = 120    # seconds per LLM call — raise it for slow reasoning models
 # rate_limit_retries = 6      # retries on HTTP 429, waiting 15s, 30s, then 60s
-# transient_retries  = 2      # retries on timeouts, connection errors and 5xx (10s pause each)
+# transient_retries  = 2      # retries on timeouts, connection errors, 5xx and malformed tool calls (10s pause each)
 # api_base           = "https://api.scaleway.ai/v1"   # OpenAI-compatible endpoint
 # api_key_env        = "SCW_SECRET_KEY"               # NAME of the env var holding its key
 
@@ -49,6 +49,15 @@ export_path = "ontology_output.ttl"   # Turtle export at the end of the run (omi
 # digest_max_entries    = 150     # classes / properties listed in each batch's digest
 # digest_seed_terms     = 30      # seed terms closest to the batch's chunks, listed in the digest
 # digest_seed_parents   = 30      # seeds' general classes (candidate parents) listed in the digest
+# requirements_path     = "cqs.json"  # competency questions per chunk, given with its text:
+#                                     # {"<doc_id>": {"<chunk_index>": ["question", ...]}} (omit: none);
+#                                     # a question may be {"question": "...", "answer": "..."}
+# requirements_check   = false     # after each batch, check each question with SPARQL and complete
+#                                     # the ontology where it cannot answer (one more LLM task per batch)
+# profile              = "domain"   # "domain": a reusable model of the domain; "application": the
+#                                     # knowledge graph of the documents, every fact of the text
+# modelling_rules_path = "rules.md"  # modelling rules (what to model) replacing the default
+#                                     # "Ontology content rules" of the system prompt (omit: default)
 # max_iterations        = 30      # LLM ↔ tool rounds per batch
 # max_tool_result_chars = 20000   # a single tool result is truncated beyond this
 # keep_recent_turns     = 3       # the last N LLM turns keep their full tool results

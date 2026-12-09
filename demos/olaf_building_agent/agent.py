@@ -28,7 +28,7 @@ from mcp.client.sse import sse_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agent_common import LoopSettings, ToolLoop, logger, olaf_headers, run, select_context, setup_logging  # noqa: E402
-from prompts import BATCH_PROMPT, SYSTEM_PROMPT  # noqa: E402
+from prompts import BATCH_PROMPT, REQUIREMENTS_CHECK_PROMPT, system_prompt  # noqa: E402
 
 # Steps done by the code itself (session context, reading/marking chunks, export) or by
 # olaf_reasoning_agent (checks, inference, curation): hidden from the LLM, refused if called.
@@ -37,6 +37,9 @@ HIDDEN_TOOLS = {
     "chunk_list", "chunk_mark_processed", "ontology_export", "seed_load", "seed_select",
     "ontology_check", "ontology_orphans", "ontology_infer", "entity_delete", "ontology_import",
 }
+
+# Seed tools, hidden too in a run without seeds (seed_ids = []): there is nothing to reuse.
+SEED_TOOLS = {"seed_list", "seed_term_get", "seed_reuse"}
 
 # Searches that always cover the seeds selected for the run (unless none is selected).
 SEED_SEARCH_TOOLS = {"concept_search", "concept_semantic_search", "property_search", "property_semantic_search"}
@@ -50,6 +53,19 @@ SELECT ?p (SAMPLE(?l) AS ?label) (SAMPLE(?t) AS ?type) (SAMPLE(?d) AS ?domain) (
         OPTIONAL {{ ?p rdfs:label ?l }} OPTIONAL {{ ?p rdfs:domain ?d }} OPTIONAL {{ ?p rdfs:range ?r }}
     }}
 }} GROUP BY ?p
+"""
+
+# Individuals of the ontology with their class, so that a batch reuses those of earlier batches.
+_INDIVIDUALS_QUERY = """
+PREFIX owl:  <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?i (SAMPLE(?l) AS ?label) (SAMPLE(?c) AS ?class) WHERE {{
+    GRAPH <urn:olaf:{ontology_id}> {{
+        ?i a owl:NamedIndividual .
+        OPTIONAL {{ ?i rdfs:label ?l }}
+        OPTIONAL {{ ?i a ?c . FILTER(?c != owl:NamedIndividual) }}
+    }}
+}} GROUP BY ?i
 """
 
 # General classes of the seeds — those with several subclasses there (Organization, Person,
@@ -74,6 +90,25 @@ def _local_name(uri: str) -> str:
     return uri.rstrip("/#").rsplit("/", 1)[-1].rsplit("#", 1)[-1]
 
 
+def _load_requirements(path: str | None) -> dict[str, dict[str, list[dict]]]:
+    """Competency questions per chunk, from a JSON file {doc_id: {chunk_index: [question, ...]}},
+    each question a string or {"question": ..., "answer": ...} (the answer the ontology should
+    give, when known). Returned as {doc_id: {chunk_index: [{"question", "answer"}]}}."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    def item(q) -> dict:
+        return {"question": str(q["question"]), "answer": q.get("answer")} if isinstance(q, dict) \
+            else {"question": str(q), "answer": None}
+    return {str(doc): {str(i): [item(q) for q in qs] for i, qs in chunks.items()} for doc, chunks in data.items()}
+
+
+def _format_requirements(items: list[dict]) -> str:
+    return "\n".join(f"- {r['question']}" + (f" — expected answer: {r['answer']}" if r.get("answer") else "")
+                     for r in items)
+
+
 
 class BuildingAgent:
     """Code-driven pipeline: extraction by batches of chunks, then export. Each batch is a
@@ -91,9 +126,20 @@ class BuildingAgent:
         self._seed_parents: list[str] | None = None  # digest lines, computed once per run
         self.export_path: str | None = agent_cfg.get("export_path")
         self.seed_ids: list[str] | None = config["olaf"].get("seed_ids")
+        # Optional requirements: competency questions the ontology should answer, per chunk.
+        self.requirements = _load_requirements(agent_cfg.get("requirements_path"))
+        # After each batch, have the LLM check with SPARQL that the ontology answers the batch's
+        # competency questions, and complete it where it does not.
+        self.requirements_check = agent_cfg.get("requirements_check", False) and bool(self.requirements)
+        hidden = HIDDEN_TOOLS | (SEED_TOOLS if self.seed_ids == [] else set())
+        # Optional modelling rules (what to model), replacing the prompt's default content rules.
+        rules_path = agent_cfg.get("modelling_rules_path")
+        rules = Path(rules_path).read_text(encoding="utf-8") if rules_path else None
+        self.system_prompt = system_prompt(with_seeds=self.seed_ids != [], modelling_rules=rules,
+                                           profile=agent_cfg.get("profile", "domain"))
         self.loop = ToolLoop(
             session, config["litellm"], mcp_tools,
-            allowed={t.name for t in mcp_tools} - HIDDEN_TOOLS,
+            allowed={t.name for t in mcp_tools} - hidden,
             settings=LoopSettings.from_config(agent_cfg, max_history_turns=20),
             refusal="Error: {tool} is not available for this task — the pipeline handles it.",
             forced_args={t: {"include_seeds": True} for t in SEED_SEARCH_TOOLS} if self.seed_ids != [] else None,
@@ -153,6 +199,9 @@ class BuildingAgent:
         props = json.loads(await self._call(
             "sparql_query", {"query": _PROPERTIES_QUERY.format(ontology_id=self.ontology_id), "limit": n}
         ))
+        individuals = json.loads(await self._call(
+            "sparql_query", {"query": _INDIVIDUALS_QUERY.format(ontology_id=self.ontology_id), "limit": n}
+        ))
         relevant, parents = [], []
         if self.seed_ids != []:  # the seeds selected for the session (seed_select), or all
             relevant = await self.relevant_seed_terms(chunks)
@@ -178,6 +227,13 @@ class BuildingAgent:
                 lines.append(f"- {p['label'] or p['p']} <{p['p']}> [{kind}]"
                              + (f" domain <{p['domain']}>" if p["domain"] else "")
                              + (f" range <{p['range']}>" if p["range"] else ""))
+        if individuals["rows"]:
+            lines.append(f"\n### Individuals ({len(individuals['rows'])} of {individuals['row_count']}) — "
+                         "reuse them by URI to add facts about them")
+            for i in individuals["rows"]:
+                cls = i["class"]
+                lines.append(f"- {i['label'] or _local_name(i['i'])} <{i['i']}>"
+                             + (f" : {labels.get(cls) or _local_name(cls)}" if cls else ""))
         if relevant:
             lines.append("\n### Seed terms closest to these chunks — reuse one when it has the same meaning "
                          "(the searches find the others)")
@@ -186,6 +242,26 @@ class BuildingAgent:
             lines.append("\n### General seed classes — candidate parents: what kind of thing is each new class?")
             lines += parents
         return "\n".join(lines)
+
+    def _requirements_of(self, chunk: dict) -> list[dict]:
+        return self.requirements.get(str(chunk.get("doc_id", "")), {}).get(str(chunk.get("chunk_index", ""))) or []
+
+    def chunk_requirements(self, chunk: dict) -> str:
+        """The competency questions given for this chunk, as a block appended to its text."""
+        questions = self._requirements_of(chunk)
+        if not questions:
+            return ""
+        return ("\n\nCompetency questions the ontology should be able to answer from this chunk:\n"
+                + _format_requirements(questions))
+
+    async def check_requirements(self, chunks: list[dict], chunks_text: str, batch_number: int) -> None:
+        """Second pass on a batch: the LLM runs a SPARQL query for each competency question of its
+        chunks, and adds what the ontology lacks to answer it (from the chunks' text only)."""
+        if not any(self._requirements_of(c) for c in chunks):
+            return
+        task = REQUIREMENTS_CHECK_PROMPT.format(batch_number=batch_number, ontology_id=self.ontology_id,
+                                                digest=await self.digest(chunks), chunks=chunks_text)
+        await self.loop.task(self.system_prompt, task, f"batch {batch_number} · requirements check")
 
     async def extract(self) -> None:
         batch_number = 0
@@ -197,13 +273,17 @@ class BuildingAgent:
             batch_number += 1
             ids = [c["id"] for c in pending]
             chunks = json.loads(await self._call("chunk_read_batch", {"chunk_ids": ids}))
-            chunks_text = "\n\n".join(
-                f"### Chunk {c['id']} (document {c.get('doc_id', '')}, #{c.get('chunk_index', '')})\n{c.get('text', '')}"
-                for c in chunks if "error" not in c
-            )
             chunks = [c for c in chunks if "error" not in c]
+            chunks_text = "\n\n".join(
+                f"### Chunk {c['id']} — source_chunk_id=\"{c['id']}\" "
+                f"(document {c.get('doc_id', '')}, part {c.get('chunk_index', '')})\n{c.get('text', '')}"
+                + self.chunk_requirements(c)
+                for c in chunks
+            )
             task = BATCH_PROMPT.format(batch_number=batch_number, digest=await self.digest(chunks), chunks=chunks_text)
-            await self.loop.task(SYSTEM_PROMPT, task, f"batch {batch_number}")
+            await self.loop.task(self.system_prompt, task, f"batch {batch_number}")
+            if self.requirements_check:
+                await self.check_requirements(chunks, chunks_text, batch_number)
 
             # If the batch failed (LLM error), the exception stops the run before this point:
             # its chunks stay pending and are picked up again on the next run.

@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -49,12 +50,17 @@ _TRANSIENT_ERRORS = (
     litellm.InternalServerError,
     litellm.ServiceUnavailableError,
 )
+# HTTP 400 messages of a provider that could not parse the model's own output (e.g. a tool call
+# whose JSON arguments are cut off): retried like a transient error.
+_MALFORMED_OUTPUT = re.compile(r"Unterminated string|Expecting (value|property name|',' delimiter)|"
+                               r"Invalid control character|Extra data|invalid JSON|tool call", re.IGNORECASE)
 
 
 def completion(llm_cfg: dict, **kwargs):
     """litellm.completion, retried on rate limits (HTTP 429) with a growing wait — quotas
     are usually per minute, so the wait goes up to a full minute — and on transient errors
-    (timeout, connection, 5xx), which are retried a few times after a short pause."""
+    (timeout, connection, 5xx, or a 400 when the provider could not parse the model's output),
+    which are retried a few times after a short pause."""
     rate_limit_retries = llm_cfg.get("rate_limit_retries", 6)
     transient_retries = llm_cfg.get("transient_retries", 2)
     rate_limited = transient = 0
@@ -72,7 +78,23 @@ def completion(llm_cfg: dict, **kwargs):
                 wait, rate_limited, rate_limit_retries, " ".join(str(exc).split())[:300],
             )
             time.sleep(wait)
-        except _TRANSIENT_ERRORS as exc:
+        except (*_TRANSIENT_ERRORS, litellm.BadRequestError, litellm.APIError) as exc:
+            # A 400 is retried only when the provider failed to parse the model's own output (a
+            # tool call with malformed JSON arguments, often a degenerate repetition cut off at
+            # max_tokens). The detail is in the chained provider error. At temperature 0 the same
+            # output would come back: the retry samples with a little temperature.
+            if isinstance(exc, litellm.APIError) and not isinstance(exc, (*_TRANSIENT_ERRORS, litellm.BadRequestError)):
+                # A generic provider error is retried only when the connection dropped.
+                if not re.search(r"disconnected|connection|reset by peer|timed out", str(exc), re.I):
+                    raise
+            elif isinstance(exc, litellm.BadRequestError):
+                detail = " ".join(str(e) for e in (exc, exc.__cause__, exc.__context__) if e)
+                if not _MALFORMED_OUTPUT.search(detail):
+                    raise
+                # Each retry samples further from the looping output: more temperature, and a
+                # penalty on repeated tokens (a loop repeats the same tool call).
+                kwargs["temperature"] = max(kwargs.get("temperature") or 0, 0.4 * (transient + 1))
+                kwargs["frequency_penalty"] = 0.3 * (transient + 1)
             if transient == transient_retries:
                 raise
             transient += 1
@@ -161,6 +183,10 @@ class LoopSettings:
         return cls(**{f: agent_cfg.get(f, getattr(base, f)) for f in cls.__dataclass_fields__})
 
 
+# Identical tool calls allowed per task before they are refused (see ToolLoop.call_tool).
+MAX_REPEATS = 2
+
+
 class ToolLoop:
     """The LLM ↔ OLAF tool loop: the LLM calls tools until it replies with plain text.
     Only the tools in `allowed` can be called; others are refused with `refusal`.
@@ -186,6 +212,9 @@ class ToolLoop:
         self.refusal = refusal
         self.verbose = verbose  # INFO-level progress (batch agents) vs DEBUG (interactive)
         self.before_call = before_call
+        # Identical calls made in the current task: a call repeated beyond MAX_REPEATS is refused,
+        # to break loops where a model re-issues the same call (it changes nothing).
+        self._calls: dict[str, int] = {}
         self.forced_args = forced_args or {}
 
     async def complete(self, messages: list[dict], tool_choice: str = "auto"):
@@ -206,13 +235,23 @@ class ToolLoop:
         """Tool call requested by the LLM; errors are returned to it so it can adapt."""
         try:
             tool_args = json.loads(raw_args) if raw_args else {}
+            if isinstance(tool_args, str):  # arguments encoded twice, as some models do
+                tool_args = json.loads(tool_args) if tool_args.strip() else {}
         except json.JSONDecodeError:
             return f"Error: invalid JSON arguments: {raw_args}"
+        if not isinstance(tool_args, dict):
+            return f"Error: the arguments must be a JSON object, got: {raw_args}"
         if tool_name not in self.allowed:
             logger.warning("Refused tool: %s", tool_name)
             return self.refusal.format(tool=tool_name)
 
         tool_args = {**tool_args, **self.forced_args.get(tool_name, {})}
+        key = f"{tool_name} {json.dumps(tool_args, sort_keys=True, default=str)}"
+        self._calls[key] = self._calls.get(key, 0) + 1
+        if self._calls[key] > MAX_REPEATS:
+            logger.warning("Refused repeated call (%d×): %s", self._calls[key], tool_name)
+            return (f"Error: you already made this exact call {self._calls[key] - 1} times in this task; "
+                    "repeating it changes nothing. Move on to the next element, or finish the task.")
         logger.info("Tool call: %s(%s)", tool_name, summarise(tool_args))
         if self.before_call:
             self.before_call(tool_name, tool_args)
@@ -232,14 +271,33 @@ class ToolLoop:
         """Loop on `messages` (extended in place) until the LLM replies without a tool call.
         Returns that reply, or None when max_iterations is reached."""
         level = logging.INFO if self.verbose else logging.DEBUG
+        self._calls = {}  # repeats are counted per task (or per question of a conversation)
         for iteration in range(1, self.settings.max_iterations + 1):
             logger.log(level, "[%s] iteration %d", label, iteration)
-            response = await self.complete(messages)
+            try:
+                response = await self.complete(messages)
+            except litellm.BadRequestError as exc:
+                # The model keeps producing invalid tool calls (typically after a run of repeated
+                # calls): end the task as on max_iterations — what it already added is kept.
+                detail = " ".join(str(e) for e in (exc, exc.__cause__, exc.__context__) if e)
+                if not _MALFORMED_OUTPUT.search(detail):
+                    raise
+                logger.warning("[%s] invalid tool calls on every retry — task ended early.", label)
+                return None
             msg = response.choices[0].message
             if usage := getattr(response, "usage", None):
-                logger.debug("Tokens — in: %s, out: %s",
-                             getattr(usage, "prompt_tokens", "?"), getattr(usage, "completion_tokens", "?"))
+                logger.info("[%s] tokens — in: %s, out: %s", label,
+                            getattr(usage, "prompt_tokens", "?"), getattr(usage, "completion_tokens", "?"))
 
+            if not msg.tool_calls and response.choices[0].finish_reason == "length":
+                # Cut off by max_tokens, e.g. the model wrote the ontology as text instead of
+                # calling tools: not a closing reply. Its text is dropped, and it is told why.
+                logger.warning("[%s] reply cut off at max_tokens without a tool call — asking again.", label)
+                messages.append({"role": "user", "content": (
+                    "Your previous reply was cut off at the token limit and was discarded. Do not write the "
+                    "ontology as text (Turtle or otherwise): add every element through tool calls, a few at "
+                    "a time. Reply in plain text only to summarise, once the task is done.")})
+                continue
             if not msg.tool_calls:
                 text = (msg.content or "").strip()
                 messages.append({"role": "assistant", "content": text})
