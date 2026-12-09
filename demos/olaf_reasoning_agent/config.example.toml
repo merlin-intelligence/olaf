@@ -30,7 +30,7 @@ model = "anthropic/claude-sonnet-4-6"
 # temperature        = 0
 # timeout            = 120    # seconds per LLM call — raise it for slow reasoning models
 # rate_limit_retries = 6      # retries on HTTP 429, waiting 15s, 30s, then 60s
-# transient_retries  = 2      # retries on timeouts, connection errors and 5xx (10s pause each)
+# transient_retries  = 2      # retries on timeouts, connection errors, 5xx and malformed tool calls (10s pause each)
 # api_base           = "https://api.scaleway.ai/v1"   # OpenAI-compatible endpoint
 # api_key_env        = "SCW_SECRET_KEY"               # NAME of the env var holding its key
 
