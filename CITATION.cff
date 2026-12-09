@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use OLAF, please cite it using the metadata from this file."
+type: software
+title: "OLAF: Ontology Learning Agentic Framework"
+abstract: >-
+  OLAF is an open-source framework in which a large language model builds an
+  OWL ontology through typed operations on a persistent, external state rather
+  than generating it. These operations are exposed as tools by a server
+  implementing the Model Context Protocol (MCP), which stores the ontology in a
+  triple store, traces every element back to its source text, reuses terms from
+  existing ontologies and checks the result with an OWL reasoner. Reference
+  agents cover the ontology lifecycle: construction, curation, merging and
+  querying.
+authors:
+  - given-names: Marion
+    family-names: Schaeffer
+    orcid: "https://orcid.org/0000-0001-9854-7482"
+    affiliation: Merlin Intelligence
+  - given-names: François
+    family-names: Oustry
+    orcid: "https://orcid.org/0009-0000-3335-6714"
+    affiliation: Merlin Intelligence
+repository-code: "https://github.com/merlin-intelligence/olaf"
+url: "https://github.com/merlin-intelligence/olaf"
+license: MIT
+version: 0.1.0
+keywords:
+  - ontology learning
+  - large language models
+  - Model Context Protocol
+  - agentic AI
+  - OWL
+  - knowledge graphs
